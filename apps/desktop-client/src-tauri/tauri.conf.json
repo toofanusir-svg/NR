@@ -1,0 +1,21 @@
+{
+  "productName": "NR Desktop",
+  "version": "0.1.0",
+  "identifier": "app.nr.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:5174",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "NR Desktop",
+        "width": 1080,
+        "height": 720,
+        "resizable": true
+      }
+    ]
+  }
+}

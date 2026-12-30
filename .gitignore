@@ -1,0 +1,27 @@
+# Rust
+/target
+Cargo.lock
+
+# Runtime data & build artifacts
+/nr-data/
+/dist/
+
+# Node / Web
+node_modules/
+dist/
+.vite/
+
+# Tauri
+apps/desktop-client/src-tauri/target/
+
+# Secrets & env
+.env
+secrets/
+*.key
+*.pem
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+[package]
+name = "nr-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nr-proto.workspace = true

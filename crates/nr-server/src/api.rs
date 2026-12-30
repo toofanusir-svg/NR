@@ -1,0 +1,1563 @@
+//! Complete REST API router for NR Central Server.
+
+use crate::store::Store;
+use nr_core::http::{HttpRequest, HttpResponse};
+use nr_core::{is_version_older, now_unix_secs};
+use nr_crypto::encoding::hex_encode;
+use nr_crypto::limits::{AUTH_LOCKOUT_SECONDS, AUTH_MAX_FAILED_ATTEMPTS};
+use nr_crypto::password::{dummy_verify, hash_secret, verify_secret};
+use nr_crypto::rand::{random_bytes, random_uuid_v4};
+use nr_crypto::sha256::sha256_hex;
+use nr_crypto::totp::{generate_secret_base32, otpauth_uri, verify_totp};
+use nr_proto::json::{self, Json};
+use nr_proto::sign_ticket;
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+const NON_LEAKING_LOGIN_MSG: &str = "اطلاعات ورود نامعتبر است یا در حال حاضر امکان ورود وجود ندارد.";
+
+pub type SharedStore = Arc<Mutex<Store>>;
+
+pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    if req.method == "OPTIONS" {
+        return HttpResponse::no_content();
+    }
+
+    let path = req.path.as_str();
+    let method = req.method.as_str();
+
+    // Embedded Persian RTL Web Admin Panel
+    if method == "GET" && (path == "/" || path == "/panel" || path == "/index.html") {
+        return HttpResponse::html(crate::ui::ADMIN_PANEL_HTML);
+    }
+
+    // Public health endpoint (used by installers & server auto-update rollback probe)
+    if method == "GET" && path == "/api/v1/health" {
+        let mut out = Json::obj();
+        out.set("status", Json::from("ok"));
+        out.set("service", Json::from("nr-server"));
+        out.set("version", Json::from(env!("CARGO_PKG_VERSION")));
+        out.set("protocol_version", Json::from(nr_proto::PROTOCOL_VERSION as u32));
+        out.set("time", Json::from(now_unix_secs()));
+        return HttpResponse::json(200, &out);
+    }
+
+    // Public client/server update check
+    if method == "GET" && path == "/api/v1/updates/check" {
+        return handle_update_check(store, req);
+    }
+    if method == "GET" && path.starts_with("/api/v1/updates/download/") {
+        let name = path.trim_start_matches("/api/v1/updates/download/");
+        return handle_update_download(store, name);
+    }
+
+    // Auth endpoints
+    match (method, path) {
+        ("POST", "/api/v1/auth/register") => return handle_register(store, req),
+        ("POST", "/api/v1/auth/verify-email") => return handle_verify_email(store, req),
+        ("POST", "/api/v1/auth/login") => return handle_login(store, req),
+        ("POST", "/api/v1/auth/refresh") => return handle_refresh(store, req),
+        ("POST", "/api/v1/auth/recovery/request") => return handle_recovery_request(store, req),
+        _ => {}
+    }
+
+    // Relay internal heartbeat (authenticated via ticket secret HMAC header)
+    if method == "POST" && path == "/api/v1/infra/relays/heartbeat" {
+        return handle_relay_heartbeat(store, req);
+    }
+
+    // Everything below requires valid Bearer access token
+    let token = match req.bearer_token() {
+        Some(t) => t,
+        None => return HttpResponse::error(401, "AUTH_REQUIRED", "نیاز به احراز هویت است."),
+    };
+    let (account_id, role) = {
+        let guard = store.lock().unwrap();
+        match guard.verify_access_token(token) {
+            Some(pair) => pair,
+            None => return HttpResponse::error(401, "AUTH_INVALID_TOKEN", "توکن نامعتبر یا منقضی است."),
+        }
+    };
+
+    match (method, path) {
+        ("POST", "/api/v1/auth/logout") => handle_logout(store, req, &account_id, &role),
+        ("GET", "/api/v1/me") => handle_me_get(store, &account_id),
+        ("PATCH", "/api/v1/me") => handle_me_patch(store, req, &account_id, &role),
+        ("POST", "/api/v1/me/change-password") => handle_change_password(store, req, &account_id, &role),
+        ("POST", "/api/v1/me/totp/setup") => handle_totp_setup(store, &account_id),
+        ("POST", "/api/v1/me/totp/enable") => handle_totp_enable(store, req, &account_id),
+        ("GET", "/api/v1/me/sessions") => handle_my_sessions(store, &account_id),
+        ("DELETE", "/api/v1/me/sessions") => handle_revoke_other_sessions(store, req, &account_id),
+
+        ("GET", "/api/v1/stats/overview") => handle_stats_overview(store, &account_id, &role),
+
+        ("GET", "/api/v1/resellers") => handle_list_resellers(store, &role),
+        ("POST", "/api/v1/resellers") => handle_create_reseller(store, req, &account_id, &role),
+        ("PATCH", p) if p.starts_with("/api/v1/resellers/") => {
+            let id = p.trim_start_matches("/api/v1/resellers/");
+            handle_patch_reseller(store, req, id, &account_id, &role)
+        }
+        ("POST", p) if p.starts_with("/api/v1/resellers/") && p.ends_with("/rotate-code") => {
+            let id = p
+                .trim_start_matches("/api/v1/resellers/")
+                .trim_end_matches("/rotate-code");
+            handle_rotate_code(store, "reseller", id, &account_id, &role, &req.remote_ip)
+        }
+
+        ("GET", "/api/v1/admins") => handle_list_admins(store, &account_id, &role),
+        ("POST", "/api/v1/admins") => handle_create_admin(store, req, &account_id, &role),
+        ("PATCH", p) if p.starts_with("/api/v1/admins/") => {
+            let id = p.trim_start_matches("/api/v1/admins/");
+            handle_patch_admin(store, req, id, &account_id, &role)
+        }
+        ("POST", p) if p.starts_with("/api/v1/admins/") && p.ends_with("/rotate-code") => {
+            let id = p
+                .trim_start_matches("/api/v1/admins/")
+                .trim_end_matches("/rotate-code");
+            handle_rotate_code(store, "admin", id, &account_id, &role, &req.remote_ip)
+        }
+
+        ("GET", "/api/v1/users") => handle_list_users(store, req, &account_id, &role),
+        ("DELETE", p) if p.starts_with("/api/v1/users/") => {
+            let id = p.trim_start_matches("/api/v1/users/");
+            handle_delete_user(store, id, &account_id, &role, &req.remote_ip)
+        }
+
+        ("GET", "/api/v1/devices") => handle_list_devices(store, &account_id, &role),
+        ("POST", "/api/v1/devices") => handle_register_device(store, req, &account_id, &role),
+        ("PUT", p) if p.starts_with("/api/v1/devices/") && p.ends_with("/unattended") => {
+            let id = p
+                .trim_start_matches("/api/v1/devices/")
+                .trim_end_matches("/unattended");
+            handle_set_unattended(store, req, id, &account_id, true)
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/devices/") && p.ends_with("/unattended") => {
+            let id = p
+                .trim_start_matches("/api/v1/devices/")
+                .trim_end_matches("/unattended");
+            handle_set_unattended(store, req, id, &account_id, false)
+        }
+
+        ("GET", "/api/v1/sessions") => handle_list_sessions(store, &account_id, &role),
+        ("POST", "/api/v1/sessions/request") => handle_request_remote_session(store, req, &account_id, &role),
+        ("POST", p) if p.starts_with("/api/v1/sessions/") && p.ends_with("/terminate") => {
+            let id = p
+                .trim_start_matches("/api/v1/sessions/")
+                .trim_end_matches("/terminate");
+            handle_terminate_session(store, id, &account_id, &role, &req.remote_ip)
+        }
+
+        ("GET", "/api/v1/infra/relays") => handle_list_relays(store, &role),
+        ("GET", "/api/v1/audit-logs") => handle_list_audit_logs(store, &role),
+        ("GET", "/api/v1/settings") => handle_get_settings(store, &role),
+        ("PUT", "/api/v1/settings") => handle_put_settings(store, req, &account_id, &role),
+
+        ("GET", "/api/v1/updates/releases") => handle_list_releases(store, &role),
+        ("POST", "/api/v1/updates/releases") => handle_publish_release(store, req, &account_id, &role),
+        ("POST", "/api/v1/updates/server/check") => handle_server_update_check(store, &role),
+
+        _ => HttpResponse::error(404, "NOT_FOUND", "مسیر درخواستی یافت نشد."),
+    }
+}
+
+fn parse_body(req: &HttpRequest) -> Result<Json, HttpResponse> {
+    json::parse(req.body_str())
+        .map_err(|_| HttpResponse::error(400, "INVALID_JSON", "ساختار JSON نامعتبر است."))
+}
+
+fn handle_register(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let full_name = body.get_str("full_name").unwrap_or("").trim();
+    let email = body.get_str("email").unwrap_or("").trim().to_lowercase();
+    let password = body.get_str("password").unwrap_or("");
+    let admin_code = body.get_str("admin_security_code").unwrap_or("").trim();
+
+    if full_name.is_empty() || !email.contains('@') || password.len() < 10 || admin_code.is_empty() {
+        return HttpResponse::error(400, "VALIDATION_ERROR", "فیلدهای ثبت‌نام ناقص یا نامعتبر هستند (رمز حداقل ۱۰ کاراکتر).");
+    }
+
+    let mut s = store.lock().unwrap();
+    if s.find_account_by_email(&email).is_some() {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
+    }
+    let admin_id = match s.find_security_code_owner("admin", admin_code) {
+        Some(id) => id,
+        None => return HttpResponse::error(403, "INVALID_ADMIN_CODE", "کد امنیتی مدیر نامعتبر است."),
+    };
+    let reseller_id = match s
+        .array("admins")
+        .iter()
+        .find(|a| a.get_str("id") == Some(&admin_id) && a.get_bool("is_active").unwrap_or(false))
+        .and_then(|a| a.get_str("reseller_id"))
+        .map(|s| s.to_owned())
+    {
+        Some(r) => r,
+        None => return HttpResponse::error(403, "ADMIN_INACTIVE", "مدیر مربوطه غیرفعال است."),
+    };
+
+    let pass_hash = match hash_secret(password) {
+        Ok(h) => h,
+        Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+    };
+    let now = now_unix_secs();
+    let acc_id = random_uuid_v4();
+    let mut acc = Json::obj();
+    acc.set("id", Json::from(acc_id.clone()));
+    acc.set("role", Json::from("user"));
+    acc.set("full_name", Json::from(full_name));
+    acc.set("email", Json::from(email.clone()));
+    acc.set("email_verified", Json::from(false));
+    acc.set("phone", Json::from(""));
+    acc.set("phone_verified", Json::from(false));
+    acc.set("telegram", Json::from(""));
+    acc.set("telegram_verified", Json::from(false));
+    acc.set("preferred_mfa_channel", Json::from("email"));
+    acc.set("password_hash", Json::from(pass_hash));
+    acc.set("totp_enabled", Json::from(false));
+    acc.set("totp_secret", Json::from(""));
+    acc.set("status", Json::from("pending_verification"));
+    acc.set("lockout_strikes", Json::from(0u32));
+    acc.set("pending_admin_id", Json::from(admin_id));
+    acc.set("pending_reseller_id", Json::from(reseller_id));
+    acc.set("created_at", Json::from(now));
+    s.push("accounts", acc);
+
+    let code_bytes = random_bytes(4).unwrap_or_else(|_| vec![1, 2, 3, 4]);
+    let otp = format!("{:06}", u32::from_be_bytes(code_bytes.try_into().unwrap()) % 1_000_000);
+    let mut ver = Json::obj();
+    ver.set("id", Json::from(random_uuid_v4()));
+    ver.set("account_id", Json::from(acc_id));
+    ver.set("email", Json::from(email.clone()));
+    ver.set("channel", Json::from("email"));
+    ver.set("code_hash", Json::from(Store::hash_key(&otp)));
+    ver.set("expires_at", Json::from(now + 600));
+    ver.set("consumed", Json::from(false));
+    s.push("verifications", ver);
+    s.audit(None, "user", "auth.register", &email, &req.remote_ip, Json::obj());
+    let _ = s.save();
+
+    let mut out = Json::obj();
+    out.set("status", Json::from("pending_verification"));
+    out.set("message", Json::from("ثبت‌نام انجام شد. کد تأیید ایمیل ارسال گردید."));
+    // Exposed only in dev mode when NR_DEV_EXPOSE_OTP=1
+    if std::env::var("NR_DEV_EXPOSE_OTP").ok().as_deref() == Some("1") {
+        out.set("dev_otp", Json::from(otp));
+    }
+    HttpResponse::json(201, &out)
+}
+
+fn handle_verify_email(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let email = body.get_str("email").unwrap_or("").trim().to_lowercase();
+    let code = body.get_str("code").unwrap_or("").trim();
+    let now = now_unix_secs();
+    let code_hash = Store::hash_key(code);
+
+    let mut s = store.lock().unwrap();
+    let mut matched_acc = None;
+    for v in s.array_mut("verifications") {
+        if v.get_str("email") == Some(&email)
+            && !v.get_bool("consumed").unwrap_or(true)
+            && v.get_u64("expires_at").unwrap_or(0) >= now
+            && v.get_str("code_hash") == Some(&code_hash)
+        {
+            v.set("consumed", Json::from(true));
+            matched_acc = v.get_str("account_id").map(|id| id.to_owned());
+            break;
+        }
+    }
+    let acc_id = match matched_acc {
+        Some(id) => id,
+        None => return HttpResponse::error(400, "INVALID_OTP", "کد تأیید نامعتبر یا منقضی است."),
+    };
+
+    let public_id = match s.allocate_public_id() {
+        Ok(pid) => pid,
+        Err(e) => return HttpResponse::error(500, "ID_ALLOC_FAILED", &e),
+    };
+
+    let (admin_id, reseller_id) = match s.find_account_mut(&acc_id) {
+        Some(acc) => {
+            acc.set("email_verified", Json::from(true));
+            acc.set("status", Json::from("active"));
+            let a = acc.get_str("pending_admin_id").unwrap_or("").to_owned();
+            let r = acc.get_str("pending_reseller_id").unwrap_or("").to_owned();
+            (a, r)
+        }
+        None => return HttpResponse::error(404, "NOT_FOUND", "حساب یافت نشد."),
+    };
+
+    let user_id = random_uuid_v4();
+    let mut user = Json::obj();
+    user.set("id", Json::from(user_id.clone()));
+    user.set("account_id", Json::from(acc_id.clone()));
+    user.set("public_id", Json::from(public_id.clone()));
+    user.set("admin_id", Json::from(admin_id));
+    user.set("reseller_id", Json::from(reseller_id));
+    user.set("is_active", Json::from(true));
+    user.set("last_activity_at", Json::from(now));
+    user.set("created_at", Json::from(now));
+    s.push("users", user);
+
+    let _ = s.create_security_code("user", &user_id);
+    s.audit(Some(&acc_id), "user", "identity.public_id_assigned", &public_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+
+    let mut out = Json::obj();
+    out.set("public_id", Json::from(public_id));
+    out.set("message", Json::from("ایمیل تأیید شد و شناسه ثابت ۱۲ رقمی صادر گردید."));
+    HttpResponse::json(200, &out)
+}
+
+fn is_scope_locked(s: &Store, scope_key: &str, now: u64) -> bool {
+    s.array("lockouts").iter().any(|l| {
+        l.get_str("scope_key") == Some(scope_key)
+            && (l.get_bool("is_permanent").unwrap_or(false)
+                || l.get_u64("locked_until").unwrap_or(0) > now)
+            && !l.get_bool("released").unwrap_or(false)
+    })
+}
+
+fn record_failed_attempt(s: &mut Store, scope_key: &str, account_id: Option<&str>, now: u64) {
+    let mut found_idx = None;
+    for (i, l) in s.array("lockouts").iter().enumerate() {
+        if l.get_str("scope_key") == Some(scope_key)
+            && !l.get_bool("released").unwrap_or(false)
+            && !l.get_bool("is_permanent").unwrap_or(false)
+        {
+            found_idx = Some(i);
+            break;
+        }
+    }
+    if let Some(i) = found_idx {
+        let entry = &mut s.array_mut("lockouts")[i];
+        let last_ts = entry.get_u64("updated_at").unwrap_or(0);
+        let prev_attempts = if now.saturating_sub(last_ts) > AUTH_LOCKOUT_SECONDS {
+            0
+        } else {
+            entry.get_u32("failed_attempts").unwrap_or(0)
+        };
+        let next = prev_attempts + 1;
+        entry.set("failed_attempts", Json::from(next));
+        entry.set("updated_at", Json::from(now));
+        if next >= AUTH_MAX_FAILED_ATTEMPTS {
+            let lock_until = now + AUTH_LOCKOUT_SECONDS;
+            entry.set("locked_until", Json::from(lock_until));
+            if let Some(aid) = account_id {
+                if let Some(acc) = s.find_account_mut(aid) {
+                    let strikes = acc.get_u32("lockout_strikes").unwrap_or(0) + 1;
+                    acc.set("lockout_strikes", Json::from(strikes));
+                }
+            }
+        }
+    } else {
+        let mut l = Json::obj();
+        l.set("id", Json::from(random_uuid_v4()));
+        l.set("scope_key", Json::from(scope_key));
+        l.set("account_id", Json::from(account_id.unwrap_or("")));
+        l.set("failed_attempts", Json::from(1u32));
+        l.set("locked_until", Json::from(0u64));
+        l.set("is_permanent", Json::from(false));
+        l.set("released", Json::from(false));
+        l.set("updated_at", Json::from(now));
+        s.push("lockouts", l);
+    }
+}
+
+fn handle_login(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let identifier = body
+        .get_str("identifier")
+        .or_else(|| body.get_str("email"))
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let password = body.get_str("password").unwrap_or("");
+    let device_fp = body.get_str("device_fingerprint").unwrap_or("unknown");
+    let totp_code = body.get_str("totp_code").unwrap_or("");
+
+    let now = now_unix_secs();
+    let key_ip = format!("acc_ip:{}", Store::hash_key(&format!("{identifier}|{}", req.remote_ip)));
+    let key_dev = format!("acc_dev:{}", Store::hash_key(&format!("{identifier}|{device_fp}")));
+
+    let mut s = store.lock().unwrap();
+    if is_scope_locked(&s, &key_ip, now) || is_scope_locked(&s, &key_dev, now) {
+        dummy_verify();
+        s.audit(None, "anonymous", "auth.login_blocked", &identifier, &req.remote_ip, Json::obj());
+        let _ = s.save();
+        return HttpResponse::error(401, "AUTH_INVALID_CREDENTIALS", NON_LEAKING_LOGIN_MSG);
+    }
+
+    let acc_opt = s.find_account_by_email(&identifier).cloned();
+    let acc = match acc_opt {
+        Some(a) => a,
+        None => {
+            dummy_verify();
+            record_failed_attempt(&mut s, &key_ip, None, now);
+            record_failed_attempt(&mut s, &key_dev, None, now);
+            let _ = s.save();
+            return HttpResponse::error(401, "AUTH_INVALID_CREDENTIALS", NON_LEAKING_LOGIN_MSG);
+        }
+    };
+
+    let acc_id = acc.get_str("id").unwrap_or("").to_owned();
+    let role = acc.get_str("role").unwrap_or("user").to_owned();
+    let status = acc.get_str("status").unwrap_or("disabled");
+    let pass_hash = acc.get_str("password_hash").unwrap_or("");
+
+    if status != "active" || !verify_secret(password, pass_hash) {
+        record_failed_attempt(&mut s, &key_ip, Some(&acc_id), now);
+        record_failed_attempt(&mut s, &key_dev, Some(&acc_id), now);
+        s.audit(Some(&acc_id), &role, "auth.login_failed", &acc_id, &req.remote_ip, Json::obj());
+        let _ = s.save();
+        return HttpResponse::error(401, "AUTH_INVALID_CREDENTIALS", NON_LEAKING_LOGIN_MSG);
+    }
+
+    if acc.get_bool("totp_enabled").unwrap_or(false) {
+        let secret = acc.get_str("totp_secret").unwrap_or("");
+        if totp_code.is_empty() {
+            return HttpResponse::error(401, "AUTH_MFA_REQUIRED", "کد احراز هویت دومرحله‌ای (TOTP) الزامی است.");
+        }
+        if !verify_totp(secret, totp_code, now) {
+            record_failed_attempt(&mut s, &key_ip, Some(&acc_id), now);
+            let _ = s.save();
+            return HttpResponse::error(401, "AUTH_INVALID_CREDENTIALS", NON_LEAKING_LOGIN_MSG);
+        }
+    }
+
+    // Clear active temp counters on successful login
+    for l in s.array_mut("lockouts") {
+        if (l.get_str("scope_key") == Some(&key_ip) || l.get_str("scope_key") == Some(&key_dev))
+            && !l.get_bool("is_permanent").unwrap_or(false)
+        {
+            l.set("released", Json::from(true));
+        }
+    }
+    if let Some(a) = s.find_account_mut(&acc_id) {
+        a.set("last_login_at", Json::from(now));
+    }
+
+    let mut tokens = match s.issue_tokens(&acc_id, &role, &req.remote_ip, device_fp) {
+        Ok(t) => t,
+        Err(_) => return HttpResponse::error(500, "TOKEN_ERROR", "خطا در صدور توکن"),
+    };
+    let clean_acc = Store::sanitize_account(&acc);
+    tokens.set("account", clean_acc);
+    if let Some(u) = s.array("users").iter().find(|u| u.get_str("account_id") == Some(&acc_id)) {
+        tokens.set("public_id", Json::from(u.get_str("public_id").unwrap_or("")));
+    }
+    s.audit(Some(&acc_id), &role, "auth.login_ok", &acc_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    HttpResponse::json(200, &tokens)
+}
+
+fn handle_refresh(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let refresh_plain = body.get_str("refresh_token").unwrap_or("");
+    let hash = Store::hash_key(refresh_plain);
+    let now = now_unix_secs();
+
+    let mut s = store.lock().unwrap();
+    let matched = s
+        .array("auth_sessions")
+        .iter()
+        .find(|x| x.get_str("refresh_hash") == Some(&hash))
+        .cloned();
+    let sess = match matched {
+        Some(x) => x,
+        None => return HttpResponse::error(401, "AUTH_INVALID_REFRESH", "نشست نامعتبر است."),
+    };
+    let family_id = sess.get_str("family_id").unwrap_or("").to_owned();
+    let acc_id = sess.get_str("account_id").unwrap_or("").to_owned();
+    if sess.get_bool("revoked").unwrap_or(false) {
+        // Reuse detection: revoke entire family!
+        for x in s.array_mut("auth_sessions") {
+            if x.get_str("family_id") == Some(&family_id) {
+                x.set("revoked", Json::from(true));
+            }
+        }
+        let _ = s.save();
+        return HttpResponse::error(401, "AUTH_REFRESH_REUSED", "نشست به دلایل امنیتی ابطال شد.");
+    }
+    if sess.get_u64("expires_at").unwrap_or(0) < now {
+        return HttpResponse::error(401, "AUTH_REFRESH_EXPIRED", "نشست منقضی شده است.");
+    }
+    // Rotate old refresh token
+    for x in s.array_mut("auth_sessions") {
+        if x.get_str("refresh_hash") == Some(&hash) {
+            x.set("revoked", Json::from(true));
+        }
+    }
+    let role = s
+        .find_account_by_id(&acc_id)
+        .and_then(|a| a.get_str("role"))
+        .unwrap_or("user")
+        .to_owned();
+    let tokens = match s.issue_tokens(&acc_id, &role, &req.remote_ip, sess.get_str("device_fp").unwrap_or("")) {
+        Ok(t) => t,
+        Err(_) => return HttpResponse::error(500, "TOKEN_ERROR", "خطا در چرخش توکن"),
+    };
+    let _ = s.save();
+    HttpResponse::json(200, &tokens)
+}
+
+fn handle_recovery_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let id = body.get_str("identifier").unwrap_or("").trim().to_lowercase();
+    let mut s = store.lock().unwrap();
+    s.audit(None, "anonymous", "auth.recovery_requested", &id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("message", Json::from("اگر حسابی با این مشخصات موجود باشد، دستورالعمل بازیابی ارسال خواهد شد."));
+    HttpResponse::json(202, &out)
+}
+
+fn handle_logout(store: &SharedStore, req: &HttpRequest, account_id: &str, role: &str) -> HttpResponse {
+    let mut s = store.lock().unwrap();
+    if let Ok(body) = parse_body(req) {
+        if let Some(rt) = body.get_str("refresh_token") {
+            let h = Store::hash_key(rt);
+            for x in s.array_mut("auth_sessions") {
+                if x.get_str("refresh_hash") == Some(&h) && x.get_str("account_id") == Some(account_id) {
+                    x.set("revoked", Json::from(true));
+                }
+            }
+        }
+    }
+    s.audit(Some(account_id), role, "auth.logout", account_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    HttpResponse::no_content()
+}
+
+fn handle_me_get(store: &SharedStore, account_id: &str) -> HttpResponse {
+    let s = store.lock().unwrap();
+    let acc = match s.find_account_by_id(account_id) {
+        Some(a) => a,
+        None => return HttpResponse::error(404, "NOT_FOUND", "حساب یافت نشد."),
+    };
+    let mut out = Store::sanitize_account(acc);
+    if let Some(u) = s.array("users").iter().find(|u| u.get_str("account_id") == Some(account_id)) {
+        out.set("public_id", Json::from(u.get_str("public_id").unwrap_or("")));
+    }
+    HttpResponse::json(200, &out)
+}
+
+fn handle_me_patch(store: &SharedStore, req: &HttpRequest, account_id: &str, role: &str) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = store.lock().unwrap();
+    if let Some(acc) = s.find_account_mut(account_id) {
+        if let Some(name) = body.get_str("full_name") {
+            acc.set("full_name", Json::from(name.trim()));
+        }
+        if let Some(ch) = body.get_str("preferred_mfa_channel") {
+            if matches!(ch, "email" | "phone" | "telegram" | "totp") {
+                acc.set("preferred_mfa_channel", Json::from(ch));
+            }
+        }
+        if let Some(ph) = body.get_str("phone") {
+            acc.set("phone", Json::from(ph.trim()));
+        }
+        if let Some(tg) = body.get_str("telegram") {
+            acc.set("telegram", Json::from(tg.trim()));
+        }
+    }
+    s.audit(Some(account_id), role, "profile.updated", account_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    handle_me_get(store, account_id)
+}
+
+fn handle_change_password(store: &SharedStore, req: &HttpRequest, account_id: &str, role: &str) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let current = body.get_str("current_password").unwrap_or("");
+    let new_pw = body.get_str("new_password").unwrap_or("");
+    let totp = body.get_str("totp_code").unwrap_or("");
+    if new_pw.len() < 10 {
+        return HttpResponse::error(400, "WEAK_PASSWORD", "رمز عبور جدید باید حداقل ۱۰ کاراکتر باشد.");
+    }
+    let now = now_unix_secs();
+    let mut s = store.lock().unwrap();
+    let (hash, totp_on, totp_sec) = match s.find_account_by_id(account_id) {
+        Some(a) => (
+            a.get_str("password_hash").unwrap_or("").to_owned(),
+            a.get_bool("totp_enabled").unwrap_or(false),
+            a.get_str("totp_secret").unwrap_or("").to_owned(),
+        ),
+        None => return HttpResponse::error(404, "NOT_FOUND", "حساب یافت نشد."),
+    };
+    if !verify_secret(current, &hash) {
+        return HttpResponse::error(401, "INVALID_PASSWORD", "رمز عبور فعلی اشتباه است.");
+    }
+    if totp_on && !verify_totp(&totp_sec, totp, now) {
+        return HttpResponse::error(401, "INVALID_TOTP", "کد تأیید دومرحله‌ای نامعتبر است.");
+    }
+    let new_hash = match hash_secret(new_pw) {
+        Ok(h) => h,
+        Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+    };
+    if let Some(a) = s.find_account_mut(account_id) {
+        a.set("password_hash", Json::from(new_hash));
+    }
+    // Revoke existing sessions on password change
+    for x in s.array_mut("auth_sessions") {
+        if x.get_str("account_id") == Some(account_id) {
+            x.set("revoked", Json::from(true));
+        }
+    }
+    s.audit(Some(account_id), role, "profile.password_changed", account_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("message", Json::from("رمز عبور با موفقیت تغییر کرد."));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_totp_setup(store: &SharedStore, account_id: &str) -> HttpResponse {
+    let secret = match generate_secret_base32() {
+        Ok(sec) => sec,
+        Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای تولید کلید"),
+    };
+    let mut s = store.lock().unwrap();
+    let email = match s.find_account_mut(account_id) {
+        Some(a) => {
+            a.set("totp_secret", Json::from(secret.clone()));
+            a.get_str("email").unwrap_or("user").to_owned()
+        }
+        None => return HttpResponse::error(404, "NOT_FOUND", "حساب یافت نشد."),
+    };
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("secret_base32", Json::from(secret.clone()));
+    out.set("otpauth_uri", Json::from(otpauth_uri("NR", &email, &secret)));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_totp_enable(store: &SharedStore, req: &HttpRequest, account_id: &str) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let code = body.get_str("code").unwrap_or("");
+    let now = now_unix_secs();
+    let mut s = store.lock().unwrap();
+    let secret = s
+        .find_account_by_id(account_id)
+        .and_then(|a| a.get_str("totp_secret"))
+        .unwrap_or("")
+        .to_owned();
+    if secret.is_empty() || !verify_totp(&secret, code, now) {
+        return HttpResponse::error(400, "INVALID_TOTP", "کد ۶ رقمی TOTP نامعتبر است.");
+    }
+    if let Some(a) = s.find_account_mut(account_id) {
+        a.set("totp_enabled", Json::from(true));
+        a.set("preferred_mfa_channel", Json::from("totp"));
+    }
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("totp_enabled", Json::from(true));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_my_sessions(store: &SharedStore, account_id: &str) -> HttpResponse {
+    let s = store.lock().unwrap();
+    let items: Vec<Json> = s
+        .array("auth_sessions")
+        .iter()
+        .filter(|x| x.get_str("account_id") == Some(account_id) && !x.get_bool("revoked").unwrap_or(false))
+        .map(|x| {
+            let mut o = Json::obj();
+            o.set("id", Json::from(x.get_str("id").unwrap_or("")));
+            o.set("ip", Json::from(x.get_str("ip").unwrap_or("")));
+            o.set("device_fp", Json::from(x.get_str("device_fp").unwrap_or("")));
+            o.set("created_at", Json::from(x.get_u64("created_at").unwrap_or(0)));
+            o
+        })
+        .collect();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(items));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_revoke_other_sessions(store: &SharedStore, req: &HttpRequest, account_id: &str) -> HttpResponse {
+    let mut s = store.lock().unwrap();
+    for x in s.array_mut("auth_sessions") {
+        if x.get_str("account_id") == Some(account_id) {
+            x.set("revoked", Json::from(true));
+        }
+    }
+    s.audit(Some(account_id), "user", "auth.sessions_revoked_all", account_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    HttpResponse::no_content()
+}
+
+fn handle_stats_overview(store: &SharedStore, _account_id: &str, _role: &str) -> HttpResponse {
+    let s = store.lock().unwrap();
+    let live_map = s.live_counts_map();
+    let active_sessions = s
+        .array("remote_sessions")
+        .iter()
+        .filter(|r| r.get_str("result") == Some("active"))
+        .count();
+    let mut out = Json::obj();
+    out.set("server_version", Json::from(env!("CARGO_PKG_VERSION")));
+    out.set("resellers_count", Json::from(s.array("resellers").len()));
+    out.set("admins_count", Json::from(s.array("admins").len()));
+    out.set("users_count", Json::from(s.array("users").len()));
+    out.set("live_users_count", Json::from(live_map.len()));
+    out.set("active_sessions_count", Json::from(active_sessions));
+    out.set("relays_count", Json::from(s.array("relays").len()));
+    out.set("releases_count", Json::from(s.array("releases").len()));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_list_resellers(store: &SharedStore, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی فقط برای مدیر ارشد مجاز است.");
+    }
+    let s = store.lock().unwrap();
+    let items: Vec<Json> = s
+        .array("resellers")
+        .iter()
+        .map(|r| {
+            let mut o = r.clone();
+            if let Some(id) = r.get_str("id") {
+                let (ua, ul, us) = s.reseller_usage(id);
+                o.set("used_admins", Json::from(ua));
+                o.set("allocated_live", Json::from(ul));
+                o.set("allocated_sessions", Json::from(us));
+            }
+            o
+        })
+        .collect();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(items));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_create_reseller(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی فقط برای مدیر ارشد مجاز است.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let display_name = body.get_str("display_name").unwrap_or("").trim();
+    let email = body.get_str("email").unwrap_or("").trim().to_lowercase();
+    let password = body.get_str("password").unwrap_or("");
+    let max_admins = body.get_u32("max_admins").unwrap_or(5);
+    let max_live = body.get_u32("max_live_users").unwrap_or(100);
+    let max_sess = body.get_u32("max_concurrent_sessions").unwrap_or(20);
+
+    if display_name.is_empty() || !email.contains('@') || password.len() < 10 {
+        return HttpResponse::error(400, "VALIDATION_ERROR", "اطلاعات ریسلر ناقص یا نامعتبر است.");
+    }
+    let mut s = store.lock().unwrap();
+    if s.find_account_by_email(&email).is_some() {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
+    }
+    let pass_hash = match hash_secret(password) {
+        Ok(h) => h,
+        Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+    };
+    let now = now_unix_secs();
+    let acc_id = random_uuid_v4();
+    let mut acc = Json::obj();
+    acc.set("id", Json::from(acc_id.clone()));
+    acc.set("role", Json::from("reseller"));
+    acc.set("full_name", Json::from(display_name));
+    acc.set("email", Json::from(email.clone()));
+    acc.set("email_verified", Json::from(true));
+    acc.set("password_hash", Json::from(pass_hash));
+    acc.set("status", Json::from("active"));
+    acc.set("totp_enabled", Json::from(false));
+    acc.set("created_at", Json::from(now));
+    s.push("accounts", acc);
+
+    let res_id = random_uuid_v4();
+    let mut res = Json::obj();
+    res.set("id", Json::from(res_id.clone()));
+    res.set("account_id", Json::from(acc_id));
+    res.set("display_name", Json::from(display_name));
+    res.set("email", Json::from(email));
+    res.set("max_admins", Json::from(max_admins));
+    res.set("max_live_users", Json::from(max_live));
+    res.set("max_concurrent_sessions", Json::from(max_sess));
+    res.set("is_active", Json::from(true));
+    res.set("created_at", Json::from(now));
+    s.push("resellers", res.clone());
+
+    let sec_code = s.create_security_code("reseller", &res_id).unwrap_or_default();
+    s.audit(Some(actor_id), role, "reseller.created", &res_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+
+    res.set("security_code_once", Json::from(sec_code));
+    HttpResponse::json(201, &res)
+}
+
+fn handle_patch_reseller(store: &SharedStore, req: &HttpRequest, id: &str, actor_id: &str, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی فقط برای مدیر ارشد مجاز است.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = store.lock().unwrap();
+    let (used_a, used_l, used_s) = s.reseller_usage(id);
+    if let Some(ma) = body.get_u32("max_admins") {
+        if ma < used_a {
+            return HttpResponse::error(409, "QUOTA_FLOOR_VIOLATION", "سقف مدیران کمتر از تعداد مدیران فعال است.");
+        }
+    }
+    if let Some(ml) = body.get_u32("max_live_users") {
+        if ml < used_l {
+            return HttpResponse::error(409, "QUOTA_FLOOR_VIOLATION", "سقف کاربران زنده کمتر از سهمیه تخصیص‌یافته است.");
+        }
+    }
+    if let Some(ms) = body.get_u32("max_concurrent_sessions") {
+        if ms < used_s {
+            return HttpResponse::error(409, "QUOTA_FLOOR_VIOLATION", "سقف نشست هم‌زمان کمتر از سهمیه تخصیص‌یافته است.");
+        }
+    }
+    let mut updated = None;
+    for r in s.array_mut("resellers") {
+        if r.get_str("id") == Some(id) {
+            if let Some(v) = body.get_str("display_name") {
+                r.set("display_name", Json::from(v.trim()));
+            }
+            if let Some(v) = body.get_u32("max_admins") {
+                r.set("max_admins", Json::from(v));
+            }
+            if let Some(v) = body.get_u32("max_live_users") {
+                r.set("max_live_users", Json::from(v));
+            }
+            if let Some(v) = body.get_u32("max_concurrent_sessions") {
+                r.set("max_concurrent_sessions", Json::from(v));
+            }
+            if let Some(v) = body.get_bool("is_active") {
+                r.set("is_active", Json::from(v));
+            }
+            updated = Some(r.clone());
+            break;
+        }
+    }
+    match updated {
+        Some(res) => {
+            s.audit(Some(actor_id), role, "reseller.updated", id, &req.remote_ip, Json::obj());
+            let _ = s.save();
+            HttpResponse::json(200, &res)
+        }
+        None => HttpResponse::error(404, "NOT_FOUND", "ریسلر یافت نشد."),
+    }
+}
+
+fn handle_rotate_code(store: &SharedStore, scope: &str, owner_id: &str, actor_id: &str, role: &str, ip: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let mut s = store.lock().unwrap();
+    let code = match s.create_security_code(scope, owner_id) {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::error(500, "INTERNAL", &e),
+    };
+    s.audit(Some(actor_id), role, "security_code.rotated", owner_id, ip, Json::obj());
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("scope", Json::from(scope));
+    out.set("owner_id", Json::from(owner_id));
+    out.set("security_code_once", Json::from(code));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_list_admins(store: &SharedStore, account_id: &str, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let s = store.lock().unwrap();
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(account_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let items: Vec<Json> = s
+        .array("admins")
+        .iter()
+        .filter(|a| {
+            role == "root_admin" || my_reseller_id.as_deref() == a.get_str("reseller_id")
+        })
+        .cloned()
+        .collect();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(items));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = store.lock().unwrap();
+    let reseller_id = if role == "reseller" {
+        match s
+            .array("resellers")
+            .iter()
+            .find(|r| r.get_str("account_id") == Some(actor_id))
+            .and_then(|r| r.get_str("id"))
+            .map(|x| x.to_owned())
+        {
+            Some(id) => id,
+            None => return HttpResponse::error(403, "FORBIDDEN_SCOPE", "ریسلر یافت نشد."),
+        }
+    } else {
+        body.get_str("reseller_id").unwrap_or("").to_owned()
+    };
+
+    let reseller = match s.array("resellers").iter().find(|r| r.get_str("id") == Some(&reseller_id)) {
+        Some(r) => r.clone(),
+        None => return HttpResponse::error(404, "RESELLER_NOT_FOUND", "ریسلر مشخص‌شده یافت نشد."),
+    };
+    let display_name = body.get_str("display_name").unwrap_or("").trim();
+    let email = body.get_str("email").unwrap_or("").trim().to_lowercase();
+    let password = body.get_str("password").unwrap_or("");
+    let max_live = body.get_u32("max_live_users").unwrap_or(10);
+    let max_sess = body.get_u32("max_concurrent_sessions").unwrap_or(5);
+    if display_name.is_empty() || !email.contains('@') || password.len() < 10 {
+        return HttpResponse::error(400, "VALIDATION_ERROR", "اطلاعات مدیر ناقص یا نامعتبر است.");
+    }
+
+    let (used_a, alloc_l, alloc_s) = s.reseller_usage(&reseller_id);
+    if used_a + 1 > reseller.get_u32("max_admins").unwrap_or(0) {
+        return HttpResponse::error(409, "QUOTA_ADMIN_LIMIT_REACHED", "سقف مجاز تعداد مدیران ریسلر تکمیل شده است.");
+    }
+    if alloc_l + max_live > reseller.get_u32("max_live_users").unwrap_or(0) {
+        return HttpResponse::error(409, "QUOTA_LIVE_LIMIT_REACHED", "مجموع کاربران زنده مدیران از سقف ریسلر بیشتر است.");
+    }
+    if alloc_s + max_sess > reseller.get_u32("max_concurrent_sessions").unwrap_or(0) {
+        return HttpResponse::error(409, "QUOTA_SESSION_LIMIT_REACHED", "مجموع نشست هم‌زمان مدیران از سقف ریسلر بیشتر است.");
+    }
+    if s.find_account_by_email(&email).is_some() {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
+    }
+
+    let pass_hash = match hash_secret(password) {
+        Ok(h) => h,
+        Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+    };
+    let now = now_unix_secs();
+    let acc_id = random_uuid_v4();
+    let mut acc = Json::obj();
+    acc.set("id", Json::from(acc_id.clone()));
+    acc.set("role", Json::from("admin"));
+    acc.set("full_name", Json::from(display_name));
+    acc.set("email", Json::from(email.clone()));
+    acc.set("email_verified", Json::from(true));
+    acc.set("password_hash", Json::from(pass_hash));
+    acc.set("status", Json::from("active"));
+    acc.set("totp_enabled", Json::from(false));
+    acc.set("created_at", Json::from(now));
+    s.push("accounts", acc);
+
+    let admin_id = random_uuid_v4();
+    let mut adm = Json::obj();
+    adm.set("id", Json::from(admin_id.clone()));
+    adm.set("account_id", Json::from(acc_id));
+    adm.set("reseller_id", Json::from(reseller_id));
+    adm.set("display_name", Json::from(display_name));
+    adm.set("email", Json::from(email));
+    adm.set("max_live_users", Json::from(max_live));
+    adm.set("max_concurrent_sessions", Json::from(max_sess));
+    adm.set("allow_file_transfer", Json::from(body.get_bool("allow_file_transfer").unwrap_or(true)));
+    adm.set("allow_clipboard", Json::from(body.get_bool("allow_clipboard").unwrap_or(true)));
+    adm.set("is_active", Json::from(true));
+    adm.set("created_at", Json::from(now));
+    s.push("admins", adm.clone());
+
+    let sec_code = s.create_security_code("admin", &admin_id).unwrap_or_default();
+    s.audit(Some(actor_id), role, "admin.created", &admin_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+
+    adm.set("security_code_once", Json::from(sec_code));
+    HttpResponse::json(201, &adm)
+}
+
+fn handle_patch_admin(store: &SharedStore, req: &HttpRequest, id: &str, actor_id: &str, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = store.lock().unwrap();
+    let mut updated = None;
+    let mut deactivated = false;
+    for a in s.array_mut("admins") {
+        if a.get_str("id") == Some(id) {
+            if let Some(v) = body.get_bool("is_active") {
+                a.set("is_active", Json::from(v));
+                if !v {
+                    deactivated = true;
+                }
+            }
+            if let Some(v) = body.get_bool("allow_file_transfer") {
+                a.set("allow_file_transfer", Json::from(v));
+            }
+            if let Some(v) = body.get_bool("allow_clipboard") {
+                a.set("allow_clipboard", Json::from(v));
+            }
+            if let Some(v) = body.get_u32("max_live_users") {
+                a.set("max_live_users", Json::from(v));
+            }
+            if let Some(v) = body.get_u32("max_concurrent_sessions") {
+                a.set("max_concurrent_sessions", Json::from(v));
+            }
+            updated = Some(a.clone());
+            break;
+        }
+    }
+    if deactivated {
+        let now = now_unix_secs();
+        for sess in s.array_mut("remote_sessions") {
+            if sess.get_str("admin_id") == Some(id) && sess.get_str("result") == Some("active") {
+                sess.set("result", Json::from("policy_terminated"));
+                sess.set("ended_at", Json::from(now));
+            }
+        }
+    }
+    match updated {
+        Some(adm) => {
+            s.audit(Some(actor_id), role, "admin.updated", id, &req.remote_ip, Json::obj());
+            let _ = s.save();
+            HttpResponse::json(200, &adm)
+        }
+        None => HttpResponse::error(404, "NOT_FOUND", "مدیر یافت نشد."),
+    }
+}
+
+fn handle_list_users(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    let s = store.lock().unwrap();
+    let live_map = s.live_counts_map();
+    let pid_filter = req.query_param("public_id");
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(actor_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let my_admin_id = s
+        .array("admins")
+        .iter()
+        .find(|a| a.get_str("account_id") == Some(actor_id))
+        .and_then(|a| a.get_str("id"))
+        .map(|x| x.to_owned());
+
+    let items: Vec<Json> = s
+        .array("users")
+        .iter()
+        .filter(|u| match role {
+            "root_admin" => true,
+            "reseller" => my_reseller_id.as_deref() == u.get_str("reseller_id"),
+            "admin" => my_admin_id.as_deref() == u.get_str("admin_id"),
+            _ => u.get_str("account_id") == Some(actor_id),
+        })
+        .filter(|u| pid_filter.map_or(true, |p| u.get_str("public_id") == Some(p)))
+        .map(|u| {
+            let mut o = u.clone();
+            let uid = u.get_str("id").unwrap_or("");
+            let state = if live_map.contains_key(uid) { "live" } else { "offline" };
+            o.set("presence", Json::from(state));
+            o
+        })
+        .collect();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(items));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_delete_user(store: &SharedStore, id: &str, actor_id: &str, role: &str, ip: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller" | "admin") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let mut s = store.lock().unwrap();
+    let mut retired = None;
+    let idx = s.array("users").iter().position(|u| u.get_str("id") == Some(id));
+    if let Some(i) = idx {
+        let removed = s.array_mut("users").remove(i);
+        if let Some(pid) = removed.get_str("public_id") {
+            let mut ret = Json::obj();
+            ret.set("public_id", Json::from(pid));
+            ret.set("original_user", Json::from(id));
+            ret.set("retired_at", Json::from(now_unix_secs()));
+            s.push("retired_public_ids", ret);
+            retired = Some(pid.to_owned());
+        }
+        if let Some(aid) = removed.get_str("account_id") {
+            if let Some(a) = s.find_account_mut(aid) {
+                a.set("status", Json::from("deleted"));
+            }
+        }
+    } else {
+        return HttpResponse::error(404, "NOT_FOUND", "کاربر یافت نشد.");
+    }
+    s.audit(Some(actor_id), role, "user.deleted_id_retired", id, ip, Json::obj());
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("retired_public_id", Json::from(retired.unwrap_or_default()));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_list_devices(store: &SharedStore, actor_id: &str, role: &str) -> HttpResponse {
+    let s = store.lock().unwrap();
+    let my_user_id = s
+        .array("users")
+        .iter()
+        .find(|u| u.get_str("account_id") == Some(actor_id))
+        .and_then(|u| u.get_str("id"))
+        .map(|x| x.to_owned());
+    let items: Vec<Json> = s
+        .array("devices")
+        .iter()
+        .filter(|d| role == "root_admin" || my_user_id.as_deref() == d.get_str("user_id"))
+        .cloned()
+        .collect();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(items));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_register_device(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = store.lock().unwrap();
+    let user_id = match s
+        .array("users")
+        .iter()
+        .find(|u| u.get_str("account_id") == Some(actor_id))
+        .and_then(|u| u.get_str("id"))
+        .map(|x| x.to_owned())
+    {
+        Some(id) => id,
+        None => return HttpResponse::error(400, "USER_NOT_FOUND", "پروفایل کاربری یافت نشد."),
+    };
+    let now = now_unix_secs();
+    let dev_uid = body.get_str("device_uid").unwrap_or("unknown");
+    let mut dev = Json::obj();
+    dev.set("id", Json::from(random_uuid_v4()));
+    dev.set("user_id", Json::from(user_id));
+    dev.set("device_uid", Json::from(dev_uid));
+    dev.set("display_name", Json::from(body.get_str("display_name").unwrap_or("Windows PC")));
+    dev.set("os_name", Json::from(body.get_str("os_name").unwrap_or("Windows")));
+    dev.set("client_version", Json::from(body.get_str("client_version").unwrap_or("0.1.0")));
+    dev.set("unattended_enabled", Json::from(false));
+    dev.set("is_revoked", Json::from(false));
+    dev.set("last_seen_at", Json::from(now));
+    dev.set("last_ip", Json::from(req.remote_ip.clone()));
+    s.push("devices", dev.clone());
+    s.audit(Some(actor_id), role, "device.registered", dev_uid, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    HttpResponse::json(201, &dev)
+}
+
+fn handle_set_unattended(store: &SharedStore, req: &HttpRequest, dev_id: &str, actor_id: &str, enable: bool) -> HttpResponse {
+    let mut s = store.lock().unwrap();
+    let pass_hash = if enable {
+        let body = match parse_body(req) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let pw = body.get_str("password").unwrap_or("");
+        if pw.len() < 8 {
+            return HttpResponse::error(400, "WEAK_PASSWORD", "رمز دسترسی بدون حضور باید حداقل ۸ کاراکتر باشد.");
+        }
+        match hash_secret(pw) {
+            Ok(h) => Some(h),
+            Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+        }
+    } else {
+        None
+    };
+
+    let mut found = false;
+    for d in s.array_mut("devices") {
+        if d.get_str("id") == Some(dev_id) {
+            d.set("unattended_enabled", Json::from(enable));
+            if let Some(h) = &pass_hash {
+                d.set("unattended_verifier_hash", Json::from(h.clone()));
+            } else {
+                d.set("unattended_verifier_hash", Json::from(""));
+            }
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return HttpResponse::error(404, "NOT_FOUND", "دستگاه یافت نشد.");
+    }
+    s.audit(Some(actor_id), "user", "device.unattended_updated", dev_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    if enable {
+        let mut out = Json::obj();
+        out.set("unattended_enabled", Json::from(true));
+        HttpResponse::json(200, &out)
+    } else {
+        HttpResponse::no_content()
+    }
+}
+
+fn handle_list_sessions(store: &SharedStore, _actor_id: &str, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller" | "admin") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let s = store.lock().unwrap();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(s.array("remote_sessions").to_vec()));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let target_pid = body.get_str("target_public_id").unwrap_or("").trim();
+    if nr_proto::PublicId::parse(target_pid).is_err() {
+        return HttpResponse::error(400, "INVALID_PUBLIC_ID", "شناسه مقصد باید دقیقاً ۱۲ رقم باشد.");
+    }
+    let mut s = store.lock().unwrap();
+    let target_user = match s.array("users").iter().find(|u| u.get_str("public_id") == Some(target_pid)) {
+        Some(u) => u.clone(),
+        None => return HttpResponse::error(404, "PEER_NOT_FOUND", "دستگاه مقصد یافت نشد."),
+    };
+    let session_id_hex = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![1; 16]));
+    let relay_id = s
+        .array("relays")
+        .first()
+        .and_then(|r| r.get_str("node_code"))
+        .unwrap_or("local-relay-01")
+        .to_owned();
+    let now = now_unix_secs();
+    let expires_at = now + 120;
+    let max_bps = 10_485_760u64;
+    let sig_supporter = sign_ticket(&s.ticket_secret, &session_id_hex, "supporter", &relay_id, expires_at, max_bps);
+
+    let mut rec = Json::obj();
+    rec.set("id", Json::from(session_id_hex.clone()));
+    rec.set("supporter_account_id", Json::from(actor_id));
+    rec.set("supportee_public_id", Json::from(target_pid));
+    rec.set("admin_id", Json::from(target_user.get_str("admin_id").unwrap_or("")));
+    rec.set("reseller_id", Json::from(target_user.get_str("reseller_id").unwrap_or("")));
+    rec.set("transport_mode", Json::from("p2p_or_relay"));
+    rec.set("relay_id", Json::from(relay_id.clone()));
+    rec.set("result", Json::from("active"));
+    rec.set("started_at", Json::from(now));
+    s.push("remote_sessions", rec);
+    s.audit(Some(actor_id), role, "session.requested", target_pid, &req.remote_ip, Json::obj());
+    let _ = s.save();
+
+    let mut ticket = Json::obj();
+    ticket.set("session_id", Json::from(session_id_hex));
+    ticket.set("role", Json::from("supporter"));
+    ticket.set("relay_id", Json::from(relay_id));
+    ticket.set("expires_at", Json::from(expires_at));
+    ticket.set("max_bps", Json::from(max_bps));
+    ticket.set("signature", Json::from(sig_supporter));
+
+    let mut out = Json::obj();
+    out.set("ticket", ticket);
+    out.set("target_public_id", Json::from(target_pid));
+    HttpResponse::json(201, &out)
+}
+
+fn handle_terminate_session(store: &SharedStore, id: &str, actor_id: &str, role: &str, ip: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller" | "admin") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let mut s = store.lock().unwrap();
+    let now = now_unix_secs();
+    let mut updated = None;
+    for sess in s.array_mut("remote_sessions") {
+        if sess.get_str("id") == Some(id) {
+            sess.set("result", Json::from("policy_terminated"));
+            sess.set("ended_at", Json::from(now));
+            updated = Some(sess.clone());
+            break;
+        }
+    }
+    if let Some(sess) = updated {
+        s.audit(Some(actor_id), role, "session.terminated", id, ip, Json::obj());
+        let _ = s.save();
+        return HttpResponse::json(202, &sess);
+    }
+    HttpResponse::error(404, "NOT_FOUND", "نشست یافت نشد.")
+}
+
+fn handle_relay_heartbeat(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let node_code = body.get_str("node_code").unwrap_or("").trim();
+    if node_code.is_empty() {
+        return HttpResponse::error(400, "MISSING_NODE_CODE", "node_code الزامی است.");
+    }
+    let mut s = store.lock().unwrap();
+    let now = now_unix_secs();
+    let sig = req.header("x-nr-relay-sig").unwrap_or("");
+    let expected = hex_encode(&nr_crypto::hmac::hmac_sha256(&s.ticket_secret, req.body_str().as_bytes()));
+    if !nr_crypto::constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
+        return HttpResponse::error(401, "INVALID_RELAY_SIG", "امضای Relay نامعتبر است.");
+    }
+    let mut found = false;
+    for r in s.array_mut("relays") {
+        if r.get_str("node_code") == Some(node_code) {
+            r.set("region", Json::from(body.get_str("region").unwrap_or("default")));
+            r.set("active_sessions", Json::from(body.get_u32("active_sessions").unwrap_or(0)));
+            r.set("bytes_forwarded", Json::from(body.get_u64("bytes_forwarded").unwrap_or(0)));
+            r.set("status", Json::from("online"));
+            r.set("last_heartbeat_at", Json::from(now));
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        let mut r = Json::obj();
+        r.set("node_code", Json::from(node_code));
+        r.set("region", Json::from(body.get_str("region").unwrap_or("default")));
+        r.set("active_sessions", Json::from(body.get_u32("active_sessions").unwrap_or(0)));
+        r.set("bytes_forwarded", Json::from(body.get_u64("bytes_forwarded").unwrap_or(0)));
+        r.set("status", Json::from("online"));
+        r.set("last_heartbeat_at", Json::from(now));
+        s.push("relays", r);
+    }
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("ok", Json::from(true));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_list_relays(store: &SharedStore, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let s = store.lock().unwrap();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(s.array("relays").to_vec()));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_list_audit_logs(store: &SharedStore, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد به لاگ ممیزی دسترسی دارد.");
+    }
+    let s = store.lock().unwrap();
+    let items: Vec<Json> = s.array("audit_logs").iter().rev().take(200).cloned().collect();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(items));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_get_settings(store: &SharedStore, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
+    }
+    let s = store.lock().unwrap();
+    HttpResponse::json(200, s.data.get("settings").unwrap_or(&Json::Null))
+}
+
+fn handle_put_settings(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = store.lock().unwrap();
+    if let Some(settings) = s.data.get("settings").cloned() {
+        let mut updated = settings;
+        for (k, v) in body.as_object().into_iter().flat_map(|m| m.iter()) {
+            updated.set(k, v.clone());
+        }
+        s.data.set("settings", updated.clone());
+        s.audit(Some(actor_id), role, "settings.updated", "system", &req.remote_ip, Json::obj());
+        let _ = s.save();
+        return HttpResponse::json(200, &updated);
+    }
+    HttpResponse::error(500, "INTERNAL", "تنظیمات یافت نشد.")
+}
+
+fn handle_list_releases(store: &SharedStore, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
+    }
+    let s = store.lock().unwrap();
+    let mut out = Json::obj();
+    out.set("items", Json::Array(s.array("releases").to_vec()));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_publish_release(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let platform = body.get_str("platform").unwrap_or("windows-x64");
+    let target_kind = body.get_str("target").unwrap_or("client"); // client | server
+    let channel = body.get_str("channel").unwrap_or("stable");
+    let version = body.get_str("version").unwrap_or("").trim();
+    let filename = body.get_str("filename").unwrap_or("").trim();
+    let sha256_hex_in = body.get_str("sha256").unwrap_or("").trim();
+    let download_url = body.get_str("download_url").unwrap_or("").trim();
+    if version.is_empty() || (filename.is_empty() && download_url.is_empty()) {
+        return HttpResponse::error(400, "VALIDATION_ERROR", "version و filename/download_url الزامی هستند.");
+    }
+
+    let mut s = store.lock().unwrap();
+    let url = if !download_url.is_empty() {
+        download_url.to_owned()
+    } else {
+        format!("/api/v1/updates/download/{filename}")
+    };
+    let sig_payload = format!("{target_kind}|{platform}|{channel}|{version}|{sha256_hex_in}|{url}");
+    let sig = hex_encode(&nr_crypto::hmac::hmac_sha256(&s.ticket_secret, sig_payload.as_bytes()));
+
+    let mut rel = Json::obj();
+    rel.set("id", Json::from(random_uuid_v4()));
+    rel.set("target", Json::from(target_kind));
+    rel.set("platform", Json::from(platform));
+    rel.set("channel", Json::from(channel));
+    rel.set("version", Json::from(version));
+    rel.set("filename", Json::from(filename));
+    rel.set("download_url", Json::from(url));
+    rel.set("sha256", Json::from(sha256_hex_in));
+    rel.set("signature", Json::from(sig));
+    rel.set("is_mandatory", Json::from(body.get_bool("is_mandatory").unwrap_or(false)));
+    rel.set("notes", Json::from(body.get_str("notes").unwrap_or("")));
+    rel.set("published_at", Json::from(now_unix_secs()));
+    s.push("releases", rel.clone());
+    if body.get_bool("set_as_min_supported").unwrap_or(false) && platform == "windows-x64" {
+        if let Some(mut st) = s.data.get("settings").cloned() {
+            st.set("min_supported_version_windows", Json::from(version));
+            s.data.set("settings", st);
+        }
+    }
+    s.audit(Some(actor_id), role, "release.published", version, &req.remote_ip, Json::obj());
+    let _ = s.save();
+    HttpResponse::json(201, &rel)
+}
+
+fn handle_update_check(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let platform = req.query_param("platform").unwrap_or("windows-x64");
+    let target = req.query_param("target").unwrap_or("client");
+    let channel = req.query_param("channel").unwrap_or("stable");
+    let current = req.query_param("current_version").unwrap_or("0.1.0");
+
+    let s = store.lock().unwrap();
+    let min_supported = s
+        .data
+        .get("settings")
+        .and_then(|st| st.get_str("min_supported_version_windows"))
+        .unwrap_or("0.1.0")
+        .to_owned();
+
+    let latest = s
+        .array("releases")
+        .iter()
+        .filter(|r| {
+            r.get_str("target") == Some(target)
+                && r.get_str("platform") == Some(platform)
+                && r.get_str("channel") == Some(channel)
+        })
+        .max_by(|a, b| {
+            let va = nr_core::parse_semver(a.get_str("version").unwrap_or("0.0.0"));
+            let vb = nr_core::parse_semver(b.get_str("version").unwrap_or("0.0.0"));
+            va.cmp(&vb)
+        });
+
+    let mut out = Json::obj();
+    out.set("current_version", Json::from(current));
+    out.set("min_supported_version", Json::from(min_supported.clone()));
+    out.set("force_upgrade", Json::from(is_version_older(current, &min_supported)));
+
+    if let Some(rel) = latest {
+        let latest_ver = rel.get_str("version").unwrap_or("0.1.0");
+        out.set("update_available", Json::from(is_version_older(current, latest_ver)));
+        out.set("latest", rel.clone());
+    } else {
+        out.set("update_available", Json::from(false));
+        out.set("latest", Json::Null);
+    }
+    HttpResponse::json(200, &out)
+}
+
+fn handle_server_update_check(store: &SharedStore, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
+    }
+    let req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/api/v1/updates/check".to_owned(),
+        query: [
+            ("target".to_owned(), "server".to_owned()),
+            ("platform".to_owned(), "linux-x64".to_owned()),
+            ("current_version".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        headers: Default::default(),
+        body: Vec::new(),
+        remote_ip: "internal".to_owned(),
+    };
+    handle_update_check(store, &req)
+}
+
+fn handle_update_download(store: &SharedStore, filename: &str) -> HttpResponse {
+    if filename.contains("..") || filename.contains('/') || filename.contains('\\') || filename.is_empty() {
+        return HttpResponse::error(400, "INVALID_FILENAME", "نام فایل نامعتبر است.");
+    }
+    let path = {
+        let s = store.lock().unwrap();
+        s.releases_dir.join(filename)
+    };
+    if !path.exists() {
+        return HttpResponse::error(404, "FILE_NOT_FOUND", "فایل انتشار یافت نشد.");
+    }
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let mut resp = HttpResponse::binary(filename, bytes.clone());
+            resp.headers.push(("X-NR-SHA256".to_owned(), sha256_hex(&bytes)));
+            resp
+        }
+        Err(_) => HttpResponse::error(500, "READ_ERROR", "خطا در خواندن فایل."),
+    }
+}

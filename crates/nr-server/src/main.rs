@@ -1,0 +1,189 @@
+//! NR Central Server binary (REST API, RFC 6455 WebSocket Signaling, Embedded Panel, Updates).
+
+mod api;
+mod store;
+mod ui;
+
+use crate::store::Store;
+use nr_core::http::{http_request, read_request, HttpResponse};
+use nr_core::ws::{read_frame, send_handshake_response, write_text_frame};
+use nr_proto::json::{self, Json};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut bind = std::env::var("NR_SERVER_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());
+    let mut data_dir = PathBuf::from(
+        std::env::var("NR_DATA_DIR").unwrap_or_else(|_| "./nr-data".to_owned()),
+    );
+    let mut ticket_secret = std::env::var("NR_TICKET_SECRET").ok();
+    let mut check_update_url: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" | "-V" => {
+                println!("nr-server {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--bind" if i + 1 < args.len() => {
+                bind = args[i + 1].clone();
+                i += 1;
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--ticket-secret" if i + 1 < args.len() => {
+                ticket_secret = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--check-update" if i + 1 < args.len() => {
+                check_update_url = Some(args[i + 1].clone());
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let Some(url) = check_update_url {
+        let full = format!(
+            "{}/api/v1/updates/check?target=server&platform=linux-x64&current_version={}",
+            url.trim_end_matches('/'),
+            env!("CARGO_PKG_VERSION")
+        );
+        match http_request("GET", &full, None, None) {
+            Ok((status, body)) => {
+                println!("HTTP {status}: {}", String::from_utf8_lossy(&body));
+            }
+            Err(e) => {
+                eprintln!("update check failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let store = Store::load_or_init(&data_dir, ticket_secret).unwrap_or_else(|e| {
+        eprintln!("[nr-server] failed to initialize store: {e}");
+        std::process::exit(1);
+    });
+    let shared = Arc::new(Mutex::new(store));
+
+    let listener = TcpListener::bind(&bind).unwrap_or_else(|e| {
+        eprintln!("[nr-server] failed to bind {bind}: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "[nr-server] v{} listening on http://{bind} (panel: http://{bind}/panel)",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else { continue };
+        let st = Arc::clone(&shared);
+        thread::spawn(move || handle_connection(stream, st));
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, store: Arc<Mutex<Store>>) {
+    let req = match read_request(&mut stream, 4 * 1024 * 1024) {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(_) => {
+            let _ = HttpResponse::error(413, "PAYLOAD_TOO_LARGE", "درخواست بیش از حد مجاز است.")
+                .write_to(&mut stream);
+            return;
+        }
+    };
+
+    // RFC 6455 WebSocket upgrade for Rendezvous & Signaling
+    if req.path == "/ws/v1/signal"
+        && req
+            .header("upgrade")
+            .map(|u| u.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false)
+    {
+        if let Some(key) = req.header("sec-websocket-key") {
+            if send_handshake_response(&mut stream, key).is_ok() {
+                handle_ws_session(stream, store);
+            }
+            return;
+        }
+    }
+
+    let resp = api::handle_request(&store, &req);
+    let _ = resp.write_to(&mut stream);
+}
+
+fn handle_ws_session(mut stream: TcpStream, store: Arc<Mutex<Store>>) {
+    let mut authed_account: Option<String> = None;
+    let mut device_uid: Option<String> = None;
+
+    while let Ok(Some((opcode, payload))) = read_frame(&mut stream) {
+        if opcode == 0x08 {
+            break; // close
+        }
+        if opcode != 0x01 {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&payload) else { continue };
+        let Ok(msg) = json::parse(text) else { continue };
+        let mtype = msg.get_str("type").unwrap_or("");
+
+        match mtype {
+            "auth" => {
+                let tok = msg.get_str("access_token").unwrap_or("");
+                device_uid = msg.get_str("device_uid").map(|s| s.to_owned());
+                let s = store.lock().unwrap();
+                if let Some((aid, _role)) = s.verify_access_token(tok) {
+                    authed_account = Some(aid.clone());
+                    let pid = s
+                        .array("users")
+                        .iter()
+                        .find(|u| u.get_str("account_id") == Some(&aid))
+                        .and_then(|u| u.get_str("public_id"))
+                        .unwrap_or("")
+                        .to_owned();
+                    let min_ver = s
+                        .data
+                        .get("settings")
+                        .and_then(|st| st.get_str("min_supported_version_windows"))
+                        .unwrap_or("0.1.0")
+                        .to_owned();
+                    drop(s);
+                    let mut reply = Json::obj();
+                    reply.set("type", Json::from("auth.ok"));
+                    reply.set("public_id", Json::from(pid));
+                    reply.set("min_supported_version", Json::from(min_ver));
+                    let _ = write_text_frame(&mut stream, &reply.to_json_string());
+                } else {
+                    let mut reply = Json::obj();
+                    reply.set("type", Json::from("auth.error"));
+                    let _ = write_text_frame(&mut stream, &reply.to_json_string());
+                    break;
+                }
+            }
+            "heartbeat" if authed_account.is_some() => {
+                let now = nr_core::now_unix_secs();
+                if let Some(duid) = &device_uid {
+                    let mut s = store.lock().unwrap();
+                    for d in s.array_mut("devices") {
+                        if d.get_str("device_uid") == Some(duid) {
+                            d.set("last_seen_at", Json::from(now));
+                        }
+                    }
+                }
+                let mut reply = Json::obj();
+                reply.set("type", Json::from("heartbeat.ack"));
+                reply.set("server_time", Json::from(now));
+                let _ = write_text_frame(&mut stream, &reply.to_json_string());
+            }
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,35 @@
+name: Release NR
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  linux-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo build --release -p nr-server -p nr-relay
+      - run: tar -czf nr-server-linux-x64.tar.gz -C target/release nr-server nr-relay
+      - run: sha256sum nr-server-linux-x64.tar.gz > nr-server-linux-x64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nr-server-linux-x64
+          path: |
+            nr-server-linux-x64.tar.gz
+            nr-server-linux-x64.sha256
+
+  windows-clients:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pwsh -File scripts/build-release.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nr-windows-installers
+          path: dist/

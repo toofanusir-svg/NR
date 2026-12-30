@@ -1,0 +1,403 @@
+//! Persistent atomic store mirroring `db/migrations/0001_init.sql`.
+//!
+//! Writes atomically via temp file + rename so crashes never corrupt state.
+//! Production Linux installs also deploy PostgreSQL 16 + Redis 7 via `scripts/install-server.sh`.
+
+use nr_core::now_unix_secs;
+use nr_crypto::encoding::hex_encode;
+use nr_crypto::password::hash_secret;
+use nr_crypto::rand::{random_bytes, random_uuid_v4};
+use nr_crypto::sha256::sha256;
+use nr_proto::json::{self, Json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct Store {
+    pub path: PathBuf,
+    pub releases_dir: PathBuf,
+    pub jwt_secret: Vec<u8>,
+    pub ticket_secret: Vec<u8>,
+    pub data: Json,
+}
+
+impl Store {
+    pub fn load_or_init(data_dir: &Path, ticket_secret_override: Option<String>) -> Result<Self, String> {
+        fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
+        let releases_dir = data_dir.join("releases");
+        fs::create_dir_all(&releases_dir).map_err(|e| format!("create releases dir: {e}"))?;
+        let path = data_dir.join("store.json");
+
+        let mut data = if path.exists() {
+            let raw = fs::read_to_string(&path).map_err(|e| format!("read store: {e}"))?;
+            json::parse(&raw).map_err(|e| format!("parse store: {e}"))?
+        } else {
+            Self::default_data()?
+        };
+
+        ensure_collection(&mut data, "accounts");
+        ensure_collection(&mut data, "auth_sessions");
+        ensure_collection(&mut data, "verifications");
+        ensure_collection(&mut data, "lockouts");
+        ensure_collection(&mut data, "resellers");
+        ensure_collection(&mut data, "admins");
+        ensure_collection(&mut data, "users");
+        ensure_collection(&mut data, "retired_public_ids");
+        ensure_collection(&mut data, "security_codes");
+        ensure_collection(&mut data, "devices");
+        ensure_collection(&mut data, "trust_rules");
+        ensure_collection(&mut data, "access_windows");
+        ensure_collection(&mut data, "relays");
+        ensure_collection(&mut data, "remote_sessions");
+        ensure_collection(&mut data, "audit_logs");
+        ensure_collection(&mut data, "releases");
+
+        if data.get("settings").is_none() {
+            let mut s = Json::obj();
+            s.set("min_supported_version_windows", Json::from("0.1.0"));
+            s.set("lockout_max_attempts", Json::from(3u32));
+            s.set("lockout_duration_seconds", Json::from(10_800u64));
+            s.set("max_file_size_bytes", Json::from(536_870_912u64));
+            s.set("server_version", Json::from(env!("CARGO_PKG_VERSION")));
+            data.set("settings", s);
+        }
+
+        let jwt_secret = match data.get_str("_jwt_secret_hex") {
+            Some(hex) => nr_crypto::encoding::hex_decode(hex).unwrap_or_else(|_| gen_secret()),
+            None => {
+                let s = gen_secret();
+                data.set("_jwt_secret_hex", Json::from(hex_encode(&s)));
+                s
+            }
+        };
+
+        let ticket_secret = if let Some(ov) = ticket_secret_override {
+            ov.into_bytes()
+        } else {
+            match data.get_str("_ticket_secret_hex") {
+                Some(hex) => nr_crypto::encoding::hex_decode(hex).unwrap_or_else(|_| gen_secret()),
+                None => {
+                    let s = gen_secret();
+                    data.set("_ticket_secret_hex", Json::from(hex_encode(&s)));
+                    s
+                }
+            }
+        };
+
+        let mut store = Self {
+            path,
+            releases_dir,
+            jwt_secret,
+            ticket_secret,
+            data,
+        };
+        store.ensure_root_admin()?;
+        store.save()?;
+        Ok(store)
+    }
+
+    fn default_data() -> Result<Json, String> {
+        Ok(Json::obj())
+    }
+
+    fn ensure_root_admin(&mut self) -> Result<(), String> {
+        let has_root = self
+            .array("accounts")
+            .iter()
+            .any(|a| a.get_str("role") == Some("root_admin"));
+        if has_root {
+            return Ok(());
+        }
+        let email = std::env::var("NR_ROOT_EMAIL")
+            .unwrap_or_else(|_| "root@nr.local".to_owned())
+            .to_lowercase();
+        let password = std::env::var("NR_ROOT_PASSWORD")
+            .unwrap_or_else(|_| "NR-Root-ChangeMe-2026!".to_owned());
+        let pass_hash = hash_secret(&password).map_err(|e| e.to_string())?;
+        let now = now_unix_secs();
+
+        let mut acc = Json::obj();
+        acc.set("id", Json::from(random_uuid_v4()));
+        acc.set("role", Json::from("root_admin"));
+        acc.set("full_name", Json::from("مدیر ارشد سامانه"));
+        acc.set("email", Json::from(email.clone()));
+        acc.set("email_verified", Json::from(true));
+        acc.set("phone", Json::from(""));
+        acc.set("phone_verified", Json::from(false));
+        acc.set("telegram", Json::from(""));
+        acc.set("telegram_verified", Json::from(false));
+        acc.set("preferred_mfa_channel", Json::from("email"));
+        acc.set("password_hash", Json::from(pass_hash));
+        acc.set("totp_enabled", Json::from(false));
+        acc.set("totp_secret", Json::from(""));
+        acc.set("status", Json::from("active"));
+        acc.set("lockout_strikes", Json::from(0u32));
+        acc.set("created_at", Json::from(now));
+        self.push("accounts", acc);
+
+        eprintln!("[nr-server] Seeded Root Admin account: {email}");
+        if std::env::var("NR_ROOT_PASSWORD").is_err() {
+            eprintln!("[nr-server] Initial password: {password} (change immediately via profile/API!)");
+        }
+        Ok(())
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let tmp = self.path.with_extension("json.tmp");
+        let content = self.data.to_pretty_string();
+        fs::write(&tmp, content.as_bytes()).map_err(|e| format!("write temp store: {e}"))?;
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
+        fs::rename(&tmp, &self.path).map_err(|e| format!("commit store: {e}"))?;
+        Ok(())
+    }
+
+    pub fn array(&self, key: &str) -> &[Json] {
+        self.data
+            .get(key)
+            .and_then(Json::as_array)
+            .unwrap_or(&[])
+    }
+
+    pub fn array_mut(&mut self, key: &str) -> &mut Vec<Json> {
+        if let Json::Object(map) = &mut self.data {
+            let entry = map
+                .entry(key.to_owned())
+                .or_insert_with(|| Json::Array(Vec::new()));
+            if let Json::Array(vec) = entry {
+                return vec;
+            }
+        }
+        unreachable!("collection ensured")
+    }
+
+    pub fn push(&mut self, key: &str, item: Json) {
+        self.array_mut(key).push(item);
+    }
+
+    pub fn find_account_by_email(&self, email_lower: &str) -> Option<&Json> {
+        self.array("accounts")
+            .iter()
+            .find(|a| a.get_str("email") == Some(email_lower))
+    }
+
+    pub fn find_account_by_id(&self, id: &str) -> Option<&Json> {
+        self.array("accounts")
+            .iter()
+            .find(|a| a.get_str("id") == Some(id))
+    }
+
+    pub fn find_account_mut(&mut self, id: &str) -> Option<&mut Json> {
+        self.array_mut("accounts")
+            .iter_mut()
+            .find(|a| a.get_str("id") == Some(id))
+    }
+
+    /// Generates a unique, permanent 12-digit public ID never present in `users` or `retired_public_ids`.
+    pub fn allocate_public_id(&self) -> Result<String, String> {
+        let mut used = BTreeSet::new();
+        for u in self.array("users") {
+            if let Some(pid) = u.get_str("public_id") {
+                used.insert(pid.to_owned());
+            }
+        }
+        for r in self.array("retired_public_ids") {
+            if let Some(pid) = r.get_str("public_id") {
+                used.insert(pid.to_owned());
+            }
+        }
+        for _ in 0..10_000 {
+            let bytes = random_bytes(8).map_err(|e| e.to_string())?;
+            let n = u64::from_be_bytes(bytes.try_into().unwrap());
+            let id = 100_000_000_000u64 + (n % 900_000_000_000u64);
+            let s = id.to_string();
+            if !used.contains(&s) {
+                return Ok(s);
+            }
+        }
+        Err("could not allocate unique 12-digit ID".to_owned())
+    }
+
+    pub fn audit(&mut self, actor_id: Option<&str>, actor_role: &str, action: &str, target: &str, ip: &str, meta: Json) {
+        let mut entry = Json::obj();
+        entry.set("id", Json::from(random_uuid_v4()));
+        entry.set("occurred_at", Json::from(now_unix_secs()));
+        entry.set("actor_id", Json::from(actor_id.unwrap_or("")));
+        entry.set("actor_role", Json::from(actor_role));
+        entry.set("action", Json::from(action));
+        entry.set("target", Json::from(target));
+        entry.set("ip", Json::from(ip));
+        entry.set("metadata", meta);
+        self.push("audit_logs", entry);
+        // Keep bounded memory footprint in file mode
+        let logs = self.array_mut("audit_logs");
+        if logs.len() > 5_000 {
+            let excess = logs.len() - 5_000;
+            logs.drain(0..excess);
+        }
+    }
+
+    pub fn hash_key(raw: &str) -> String {
+        hex_encode(&sha256(raw.as_bytes()))
+    }
+
+    pub fn reseller_usage(&self, reseller_id: &str) -> (u32, u32, u32) {
+        let mut admins = 0u32;
+        let mut alloc_live = 0u32;
+        let mut alloc_sess = 0u32;
+        for a in self.array("admins") {
+            if a.get_str("reseller_id") == Some(reseller_id)
+                && a.get_bool("is_active").unwrap_or(false)
+            {
+                admins += 1;
+                alloc_live += a.get_u32("max_live_users").unwrap_or(0);
+                alloc_sess += a.get_u32("max_concurrent_sessions").unwrap_or(0);
+            }
+        }
+        (admins, alloc_live, alloc_sess)
+    }
+
+    pub fn find_security_code_owner(&self, scope: &str, raw_code: &str) -> Option<String> {
+        for c in self.array("security_codes") {
+            if c.get_str("scope") == Some(scope) && c.get_bool("is_active").unwrap_or(false) {
+                if let Some(h) = c.get_str("code_hash") {
+                    if nr_crypto::password::verify_secret(raw_code, h) {
+                        return c.get_str("owner_id").map(|s| s.to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn create_security_code(&mut self, scope: &str, owner_id: &str) -> Result<String, String> {
+        // Deactivate previous codes for this owner+scope
+        for c in self.array_mut("security_codes") {
+            if c.get_str("scope") == Some(scope) && c.get_str("owner_id") == Some(owner_id) {
+                c.set("is_active", Json::from(false));
+            }
+        }
+        let raw = random_bytes(10).map_err(|e| e.to_string())?;
+        let prefix = match scope {
+            "reseller" => "NR-R",
+            "admin" => "NR-A",
+            _ => "NR-U",
+        };
+        let plain = format!("{prefix}-{}", hex_encode(&raw).to_uppercase());
+        let code_hash = hash_secret(&plain).map_err(|e| e.to_string())?;
+        let mut entry = Json::obj();
+        entry.set("id", Json::from(random_uuid_v4()));
+        entry.set("scope", Json::from(scope));
+        entry.set("owner_id", Json::from(owner_id));
+        entry.set("prefix", Json::from(&plain[..plain.len().min(8)]));
+        entry.set("code_hash", Json::from(code_hash));
+        entry.set("is_active", Json::from(true));
+        entry.set("created_at", Json::from(now_unix_secs()));
+        self.push("security_codes", entry);
+        Ok(plain)
+    }
+
+    pub fn sanitize_account(acc: &Json) -> Json {
+        let mut out = Json::obj();
+        for k in [
+            "id",
+            "role",
+            "full_name",
+            "email",
+            "email_verified",
+            "phone",
+            "phone_verified",
+            "telegram",
+            "telegram_verified",
+            "preferred_mfa_channel",
+            "totp_enabled",
+            "status",
+            "created_at",
+            "last_login_at",
+        ] {
+            if let Some(v) = acc.get(k) {
+                out.set(k, v.clone());
+            }
+        }
+        out
+    }
+
+    pub fn issue_tokens(&mut self, account_id: &str, role: &str, ip: &str, device_fp: &str) -> Result<Json, String> {
+        let now = now_unix_secs();
+        let exp = now + 900; // 15m access token
+        let mut claims = Json::obj();
+        claims.set("sub", Json::from(account_id));
+        claims.set("role", Json::from(role));
+        claims.set("iat", Json::from(now));
+        claims.set("exp", Json::from(exp));
+        claims.set("jti", Json::from(random_uuid_v4()));
+        let access_token = nr_crypto::jwt::sign_token(&self.jwt_secret, &claims.to_json_string());
+
+        let refresh_plain = hex_encode(&random_bytes(32).map_err(|e| e.to_string())?);
+        let refresh_hash = Self::hash_key(&refresh_plain);
+        let family_id = random_uuid_v4();
+
+        let mut sess = Json::obj();
+        sess.set("id", Json::from(random_uuid_v4()));
+        sess.set("account_id", Json::from(account_id));
+        sess.set("family_id", Json::from(family_id));
+        sess.set("refresh_hash", Json::from(refresh_hash));
+        sess.set("device_fp", Json::from(device_fp));
+        sess.set("ip", Json::from(ip));
+        sess.set("created_at", Json::from(now));
+        sess.set("last_seen_at", Json::from(now));
+        sess.set("expires_at", Json::from(now + 30 * 86_400));
+        sess.set("revoked", Json::from(false));
+        self.push("auth_sessions", sess);
+
+        let mut out = Json::obj();
+        out.set("access_token", Json::from(access_token));
+        out.set("refresh_token", Json::from(refresh_plain));
+        out.set("expires_in", Json::from(900u32));
+        out.set("token_type", Json::from("Bearer"));
+        Ok(out)
+    }
+
+    pub fn verify_access_token(&self, token: &str) -> Option<(String, String)> {
+        let payload = nr_crypto::jwt::verify_token(&self.jwt_secret, token).ok()?;
+        let json = json::parse(&payload).ok()?;
+        let exp = json.get_u64("exp")?;
+        if now_unix_secs() > exp {
+            return None;
+        }
+        let sub = json.get_str("sub")?.to_owned();
+        let role = json.get_str("role")?.to_owned();
+        let acc = self.find_account_by_id(&sub)?;
+        if acc.get_str("status") != Some("active") {
+            return None;
+        }
+        Some((sub, role))
+    }
+
+    pub fn live_counts_map(&self) -> BTreeMap<String, u32> {
+        let mut counts = BTreeMap::new();
+        let now = now_unix_secs();
+        for d in self.array("devices") {
+            if let Some(seen) = d.get_u64("last_seen_at") {
+                if now.saturating_sub(seen) <= 60 {
+                    if let Some(uid) = d.get_str("user_id") {
+                        *counts.entry(uid.to_owned()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        counts
+    }
+}
+
+fn ensure_collection(root: &mut Json, name: &str) {
+    if root.get(name).is_none() {
+        root.set(name, Json::Array(Vec::new()));
+    }
+}
+
+fn gen_secret() -> Vec<u8> {
+    random_bytes(32).unwrap_or_else(|_| b"fallback-dev-only-secret-0123456".to_vec())
+}

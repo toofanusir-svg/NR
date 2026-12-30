@@ -1,0 +1,8 @@
+[package]
+name = "nr-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nr-crypto.workspace = true

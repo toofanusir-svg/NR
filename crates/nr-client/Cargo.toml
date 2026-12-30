@@ -1,0 +1,9 @@
+[package]
+name = "nr-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nr-core.workspace = true
+nr-proto.workspace = true

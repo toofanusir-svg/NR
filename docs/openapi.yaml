@@ -1,0 +1,434 @@
+openapi: 3.1.0
+info:
+  title: NR Remote Desktop API
+  version: 1.0.0
+  description: >
+    قرارداد رسمی REST API برای سرور مرکزی پروژه NR شامل احراز هویت،
+    مدیریت سلسله‌مراتبی (Root Admin -> Reseller -> Admin -> User)،
+    سهمیه‌ها، دستگاه‌ها، نشست‌های ریموت، سرورهای Relay و به‌روزرسانی خودکار.
+servers:
+  - url: https://api.nr.example/api/v1
+    description: Production (TLS 1.3)
+  - url: http://localhost:8080/api/v1
+    description: Local Development
+
+tags:
+  - name: Auth
+  - name: Profile
+  - name: Resellers
+  - name: Admins
+  - name: Users
+  - name: Devices
+  - name: Sessions
+  - name: Infrastructure
+  - name: Updates
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      security: []
+      summary: ثبت‌نام کاربر جدید با کد امنیتی مدیر
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [full_name, email, password, admin_security_code]
+              properties:
+                full_name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10 }
+                admin_security_code: { type: string }
+      responses:
+        '201':
+          description: حساب ایجاد شد و ایمیل تأیید ارسال گردید (شناسه ۱۲ رقمی پس از تأیید ایمیل صادر می‌شود).
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /auth/verify-email:
+    post:
+      tags: [Auth]
+      security: []
+      summary: تأیید ایمیل و صدور شناسه ثابت ۱۲ رقمی
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              properties:
+                email: { type: string, format: email }
+                code: { type: string }
+      responses:
+        '200':
+          description: ایمیل تأیید شد.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  public_id: { type: string, pattern: '^[1-9][0-9]{11}$' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      security: []
+      summary: ورود به سامانه (پاسخ خطای غیرمفصح + سیاست ۳ تلاش ناموفق/۳ ساعت)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, password]
+              properties:
+                identifier: { type: string, description: ایمیل یا نام کاربری }
+                password: { type: string }
+                device_fingerprint: { type: string }
+                totp_code: { type: string }
+      responses:
+        '200':
+          description: ورود موفق
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPair'
+        '401':
+          description: خطای یکسان و غیرمفصح (`AUTH_INVALID_CREDENTIALS` یا `AUTH_MFA_REQUIRED`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      security: []
+      summary: چرخش Refresh Token (با Reuse Detection)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '200':
+          description: توکن‌های جدید صادر شد.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPair'
+
+  /auth/recovery/request:
+    post:
+      tags: [Auth]
+      security: []
+      summary: درخواست بازیابی امن حساب (پاسخ عمومی غیرمفصح)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, channel]
+              properties:
+                identifier: { type: string }
+                channel: { type: string, enum: [email, phone, telegram] }
+      responses:
+        '202':
+          description: درخواست دریافت شد.
+
+  /me:
+    get:
+      tags: [Profile]
+      summary: دریافت پروفایل کاربر جاری و نشست‌های فعال
+      responses:
+        '200':
+          description: اطلاعات پروفایل جاری
+    patch:
+      tags: [Profile]
+      summary: ویرایش اطلاعات پروفایل (تغییر ایمیل/تلفن/تلگرام نیاز به تأیید مجدد دارد)
+      responses:
+        '200':
+          description: تغییرات ثبت یا برای تأیید ارسال شد.
+
+  /me/change-password:
+    post:
+      tags: [Profile]
+      summary: تغییر رمز عبور با بررسی رمز قبلی و کد تأیید کانال منتخب
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password, verification_channel, verification_code]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string, minLength: 10 }
+                verification_channel: { type: string, enum: [email, phone, telegram, totp] }
+                verification_code: { type: string }
+      responses:
+        '200':
+          description: رمز عبور تغییر یافت.
+
+  /me/sessions:
+    get:
+      tags: [Profile]
+      summary: لیست نشست‌های فعال حساب جاری
+      responses:
+        '200':
+          description: فهرست نشست‌های فعال
+    delete:
+      tags: [Profile]
+      summary: خروج از تمام سایر دستگاه‌ها
+      responses:
+        '204':
+          description: سایر نشست‌ها ابطال شدند.
+
+  /resellers:
+    get:
+      tags: [Resellers]
+      summary: فهرست تمام ریسلرها (فقط Root Admin)
+      responses:
+        '200':
+          description: فهرست ریسلرها و مصرف سهمیه
+    post:
+      tags: [Resellers]
+      summary: ایجاد ریسلر جدید (فقط Root Admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateResellerRequest'
+      responses:
+        '201':
+          description: ریسلر ایجاد شد.
+
+  /resellers/{reseller_id}:
+    patch:
+      tags: [Resellers]
+      summary: ویرایش مشخصات، سهمیه یا وضعیت فعال/غیرفعال ریسلر
+      parameters:
+        - name: reseller_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: ریسلر به‌روزرسانی شد.
+
+  /resellers/{reseller_id}/rotate-security-code:
+    post:
+      tags: [Resellers]
+      summary: صدور کد امنیتی جدید برای ریسلر
+      parameters:
+        - name: reseller_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: کد جدید فقط در همین پاسخ نمایش داده می‌شود.
+
+  /admins:
+    get:
+      tags: [Admins]
+      summary: فهرست مدیران (بر اساس محدوده دسترسی Root یا Reseller)
+      responses:
+        '200':
+          description: فهرست مدیران و مصرف سهمیه
+    post:
+      tags: [Admins]
+      summary: ایجاد مدیر جدید تحت ریسلر مشخص
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAdminRequest'
+      responses:
+        '201':
+          description: مدیر ایجاد شد.
+        '409':
+          description: عبور از سقف سهمیه ریسلر
+
+  /admins/{admin_id}:
+    patch:
+      tags: [Admins]
+      summary: ویرایش سهمیه، مجوز فایل/کلیپ‌بورد یا فعال/غیرفعال‌سازی مدیر
+      parameters:
+        - name: admin_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: مدیر به‌روزرسانی شد.
+
+  /users:
+    get:
+      tags: [Users]
+      summary: فهرست کاربران با فیلتر شناسه ۱۲ رقمی و وضعیت Live/In Session
+      parameters:
+        - name: public_id
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, enum: [offline, live, in_session] }
+      responses:
+        '200':
+          description: فهرست کاربران
+
+  /devices:
+    get:
+      tags: [Devices]
+      summary: فهرست دستگاه‌های ثبت‌شده
+      responses:
+        '200':
+          description: فهرست دستگاه‌ها
+
+  /devices/{device_id}/unattended:
+    put:
+      tags: [Devices]
+      summary: فعال/غیرفعال‌سازی و تنظیم دسترسی بدون حضور برای یک دستگاه
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: تنظیمات ذخیره شد.
+    delete:
+      tags: [Devices]
+      summary: لغو فوری دسترسی بدون حضور از راه دور
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: دسترسی لغو شد.
+
+  /sessions:
+    get:
+      tags: [Sessions]
+      summary: گزارش نشست‌های ریموت (بدون اطلاعات حساس)
+      responses:
+        '200':
+          description: لیست نشست‌ها و آمار کیفیت
+
+  /sessions/{session_id}/terminate:
+    post:
+      tags: [Sessions]
+      summary: قطع فوری نشست فعال
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '202':
+          description: دستور قطع نشست ارسال شد.
+
+  /infra/relays:
+    get:
+      tags: [Infrastructure]
+      summary: وضعیت سرورهای Relay و منابع سیستم (Root Admin)
+      responses:
+        '200':
+          description: لیست نودهای Relay
+
+  /updates/check:
+    get:
+      tags: [Updates]
+      security: []
+      summary: بررسی آخرین نسخه و حداقل نسخه مجاز کلاینت
+      parameters:
+        - name: platform
+          in: query
+          required: true
+          schema: { type: string, example: windows-x64 }
+        - name: current_version
+          in: query
+          required: true
+          schema: { type: string, example: 0.1.0 }
+      responses:
+        '200':
+          description: مانیفست امضاشده نسخه جدید
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    ErrorResponse:
+      description: خطای درخواست
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+  schemas:
+    ApiError:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+
+    TokenPair:
+      type: object
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in: { type: integer, example: 900 }
+        token_type: { type: string, example: Bearer }
+
+    CreateResellerRequest:
+      type: object
+      required: [display_name, full_name, email, password, max_admins, max_live_users, max_concurrent_sessions]
+      properties:
+        display_name: { type: string }
+        full_name: { type: string }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 10 }
+        max_admins: { type: integer, minimum: 0 }
+        max_live_users: { type: integer, minimum: 0 }
+        max_concurrent_sessions: { type: integer, minimum: 0 }
+        is_active: { type: boolean, default: true }
+
+    CreateAdminRequest:
+      type: object
+      required: [reseller_id, display_name, full_name, email, password, max_live_users, max_concurrent_sessions]
+      properties:
+        reseller_id: { type: string, format: uuid }
+        display_name: { type: string }
+        full_name: { type: string }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 10 }
+        max_users: { type: integer, nullable: true, minimum: 0 }
+        max_live_users: { type: integer, minimum: 0 }
+        max_concurrent_sessions: { type: integer, minimum: 0 }
+        allow_file_transfer: { type: boolean, default: true }
+        allow_clipboard: { type: boolean, default: true }
