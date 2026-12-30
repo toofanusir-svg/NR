@@ -460,13 +460,37 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
         ("POST", "/local/register") => {
             proxy_pass(&state, "POST", "/api/v1/auth/register", None, Some(req.body_str()))
         }
-        ("POST", "/local/session-request") => proxy_pass(
-            &state,
-            "POST",
-            "/api/v1/sessions/request",
-            bearer.as_deref(),
-            Some(req.body_str()),
-        ),
+        ("POST", "/local/session-request") => {
+            if bearer.is_some() {
+                proxy_pass(
+                    &state,
+                    "POST",
+                    "/api/v1/sessions/request",
+                    bearer.as_deref(),
+                    Some(req.body_str()),
+                )
+            } else {
+                // Guest session request (works without login or admin!)
+                let mut body = json::parse(req.body_str()).unwrap_or_else(|_| Json::obj());
+                let need_claim = state.lock().unwrap().device_token().is_empty();
+                if need_claim {
+                    let _ = claim_device_id(&state);
+                }
+                let (duid, dtok) = {
+                    let st = state.lock().unwrap();
+                    (st.device_uid(), st.device_token())
+                };
+                body.set("device_uid", Json::from(duid));
+                body.set("device_token", Json::from(dtok));
+                proxy_pass(
+                    &state,
+                    "POST",
+                    "/api/v1/sessions/guest-request",
+                    None,
+                    Some(&body.to_json_string()),
+                )
+            }
+        }
         ("GET", "/local/users") => {
             proxy_pass(&state, "GET", "/api/v1/users", bearer.as_deref(), None)
         }
@@ -663,11 +687,17 @@ async function registerAcc() {{
   }} catch (e) {{ authOut.className = 'err'; authOut.textContent = e.message; }}
 }}
 async function connectPeer() {{
-  if (!TOKEN) {{ connOut.className = 'warn'; connOut.textContent = 'برای درخواست نشست ابتدا وارد حساب ایمیل خود شوید.'; return; }}
-  const r = await fetch('/local/session-request', {{method:'POST', headers:{{'Content-Type':'application/json','Authorization':'Bearer '+TOKEN}}, body:JSON.stringify({{target_public_id:peerId.value, quality:quality.value}})}});
-  const d = await r.json();
-  connOut.className = r.ok ? 'ok' : 'err';
-  connOut.textContent = r.ok ? ('تیکت امن نشست صادر شد | Relay: ' + d.ticket.relay_id + ' | Session: ' + d.ticket.session_id.slice(0,12)) : ((d.error && d.error.message) || 'خطا');
+  const headers = {{'Content-Type':'application/json'}};
+  if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  connOut.className = 'muted'; connOut.textContent = 'در حال برقراری درخواست نشست...';
+  try {{
+    const r = await fetch('/local/session-request', {{method:'POST', headers, body:JSON.stringify({{target_public_id:peerId.value, quality:quality.value}})}});
+    const d = await r.json();
+    connOut.className = r.ok ? 'ok' : 'err';
+    connOut.textContent = r.ok ? ('تیکت امن نشست صادر شد | Relay: ' + d.ticket.relay_id + ' | Session: ' + d.ticket.session_id.slice(0,12)) : ((d.error && d.error.message) || 'خطا');
+  }} catch (e) {{
+    connOut.className = 'err'; connOut.textContent = e.message;
+  }}
 }}
 async function loadUsers() {{
   if (!TOKEN) {{ document.getElementById('adminUsers').textContent = 'ابتدا با حساب مدیر وارد شوید.'; return; }}

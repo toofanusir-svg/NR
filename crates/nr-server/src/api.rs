@@ -52,11 +52,18 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         let name = path.trim_start_matches("/api/v1/updates/download/");
         return handle_update_download(store, name);
     }
+    if method == "GET" && path == "/api/v1/downloads/apps" {
+        return handle_list_app_downloads(store, req);
+    }
+    if method == "GET" && path == "/api/v1/downloads/client/user" {
+        return handle_download_client_app(store, "user");
+    }
 
-    // Public device ID claim & guest heartbeat (works without login or admin)
+    // Public device ID claim, guest heartbeat & guest session request (works without login or admin)
     match (method, path) {
         ("POST", "/api/v1/devices/claim-id") => return handle_claim_device_id(store, req),
         ("POST", "/api/v1/devices/guest-heartbeat") => return handle_guest_heartbeat(store, req),
+        ("POST", "/api/v1/sessions/guest-request") => return handle_guest_session_request(store, req),
         _ => {}
     }
 
@@ -162,8 +169,16 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         ("GET", "/api/v1/settings") => handle_get_settings(store, &role),
         ("PUT", "/api/v1/settings") => handle_put_settings(store, req, &account_id, &role),
 
+        ("GET", "/api/v1/downloads/client/admin") => {
+            if !matches!(role.as_str(), "root_admin" | "reseller" | "admin") {
+                HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی دانلود اپ مدیر فقط برای مدیران و ریسلرها مجاز است.")
+            } else {
+                handle_download_client_app(store, "admin")
+            }
+        }
         ("GET", "/api/v1/updates/releases") => handle_list_releases(store, &role),
         ("POST", "/api/v1/updates/releases") => handle_publish_release(store, req, &account_id, &role),
+        ("POST", "/api/v1/updates/upload") => handle_upload_release_file(store, req, &account_id, &role),
         ("POST", "/api/v1/updates/server/check") => handle_server_update_check(store, &role),
         ("POST", "/api/v1/updates/server/apply") => handle_server_update_apply(store, req, &account_id, &role),
         ("GET", "/api/v1/updates/server/status") => handle_server_update_status(store, &role),
@@ -729,24 +744,153 @@ fn handle_revoke_other_sessions(store: &SharedStore, req: &HttpRequest, account_
     HttpResponse::no_content()
 }
 
-fn handle_stats_overview(store: &SharedStore, _account_id: &str, _role: &str) -> HttpResponse {
+fn handle_stats_overview(store: &SharedStore, account_id: &str, role: &str) -> HttpResponse {
     let s = store.lock().unwrap();
     let live_map = s.live_counts_map();
-    let active_sessions = s
-        .array("remote_sessions")
-        .iter()
-        .filter(|r| r.get_str("result") == Some("active"))
-        .count();
     let mut out = Json::obj();
-    out.set("server_version", Json::from(env!("CARGO_PKG_VERSION")));
-    out.set("server_commit", Json::from(current_build_commit(&s)));
-    out.set("resellers_count", Json::from(s.array("resellers").len()));
-    out.set("admins_count", Json::from(s.array("admins").len()));
-    out.set("users_count", Json::from(s.array("users").len()));
-    out.set("live_users_count", Json::from(live_map.len()));
-    out.set("active_sessions_count", Json::from(active_sessions));
-    out.set("relays_count", Json::from(s.array("relays").len()));
-    out.set("releases_count", Json::from(s.array("releases").len()));
+    out.set("role", Json::from(role));
+
+    match role {
+        "root_admin" => {
+            let active_sessions = s
+                .array("remote_sessions")
+                .iter()
+                .filter(|r| r.get_str("result") == Some("active"))
+                .count();
+            out.set("server_version", Json::from(env!("CARGO_PKG_VERSION")));
+            out.set("server_commit", Json::from(current_build_commit(&s)));
+            out.set("resellers_count", Json::from(s.array("resellers").len()));
+            out.set("admins_count", Json::from(s.array("admins").len()));
+            out.set("users_count", Json::from(s.array("users").len()));
+            out.set("live_users_count", Json::from(live_map.len()));
+            out.set("active_sessions_count", Json::from(active_sessions));
+            out.set("relays_count", Json::from(s.array("relays").len()));
+            out.set("releases_count", Json::from(s.array("releases").len()));
+        }
+        "reseller" => {
+            let res = s
+                .array("resellers")
+                .iter()
+                .find(|r| r.get_str("account_id") == Some(account_id));
+            let res_id = res.and_then(|r| r.get_str("id")).unwrap_or("");
+            let res_name = res.and_then(|r| r.get_str("display_name")).unwrap_or("");
+            let (used_a, alloc_l, alloc_s) = s.reseller_usage(res_id);
+            let my_admins_count = s
+                .array("admins")
+                .iter()
+                .filter(|a| a.get_str("reseller_id") == Some(res_id))
+                .count();
+            let my_users: Vec<&Json> = s
+                .array("users")
+                .iter()
+                .filter(|u| u.get_str("reseller_id") == Some(res_id))
+                .collect();
+            let my_live = my_users
+                .iter()
+                .filter(|u| live_map.contains_key(u.get_str("id").unwrap_or("")))
+                .count();
+            let my_sessions = s
+                .array("remote_sessions")
+                .iter()
+                .filter(|r| {
+                    r.get_str("result") == Some("active")
+                        && r.get_str("reseller_id") == Some(res_id)
+                })
+                .count();
+
+            out.set("reseller_name", Json::from(res_name));
+            out.set("admins_count", Json::from(my_admins_count));
+            out.set("used_admins", Json::from(used_a));
+            out.set("max_admins", Json::from(res.and_then(|r| r.get_u32("max_admins")).unwrap_or(0)));
+            out.set("users_count", Json::from(my_users.len()));
+            out.set("live_users_count", Json::from(my_live));
+            out.set("allocated_live", Json::from(alloc_l));
+            out.set("max_live_users", Json::from(res.and_then(|r| r.get_u32("max_live_users")).unwrap_or(0)));
+            out.set("active_sessions_count", Json::from(my_sessions));
+            out.set("allocated_sessions", Json::from(alloc_s));
+            out.set(
+                "max_concurrent_sessions",
+                Json::from(res.and_then(|r| r.get_u32("max_concurrent_sessions")).unwrap_or(0)),
+            );
+        }
+        "admin" => {
+            let adm = s
+                .array("admins")
+                .iter()
+                .find(|a| a.get_str("account_id") == Some(account_id));
+            let adm_id = adm.and_then(|a| a.get_str("id")).unwrap_or("");
+            let adm_name = adm.and_then(|a| a.get_str("display_name")).unwrap_or("");
+            let rid = adm.and_then(|a| a.get_str("reseller_id")).unwrap_or("");
+            let rname = if rid == "root" {
+                "مدیر ارشد (root)".to_owned()
+            } else {
+                s.array("resellers")
+                    .iter()
+                    .find(|r| r.get_str("id") == Some(rid))
+                    .and_then(|r| r.get_str("display_name"))
+                    .unwrap_or(rid)
+                    .to_owned()
+            };
+            let my_users: Vec<&Json> = s
+                .array("users")
+                .iter()
+                .filter(|u| u.get_str("admin_id") == Some(adm_id))
+                .collect();
+            let my_live = my_users
+                .iter()
+                .filter(|u| live_map.contains_key(u.get_str("id").unwrap_or("")))
+                .count();
+            let my_sessions = s
+                .array("remote_sessions")
+                .iter()
+                .filter(|r| {
+                    r.get_str("result") == Some("active")
+                        && r.get_str("admin_id") == Some(adm_id)
+                })
+                .count();
+
+            out.set("admin_name", Json::from(adm_name));
+            out.set("reseller_name", Json::from(rname));
+            out.set("users_count", Json::from(my_users.len()));
+            out.set("live_users_count", Json::from(my_live));
+            out.set("max_live_users", Json::from(adm.and_then(|a| a.get_u32("max_live_users")).unwrap_or(0)));
+            out.set("active_sessions_count", Json::from(my_sessions));
+            out.set(
+                "max_concurrent_sessions",
+                Json::from(adm.and_then(|a| a.get_u32("max_concurrent_sessions")).unwrap_or(0)),
+            );
+            out.set(
+                "allow_file_transfer",
+                Json::from(adm.and_then(|a| a.get_bool("allow_file_transfer")).unwrap_or(false)),
+            );
+            out.set(
+                "allow_clipboard",
+                Json::from(adm.and_then(|a| a.get_bool("allow_clipboard")).unwrap_or(false)),
+            );
+        }
+        _ => {
+            let usr = s
+                .array("users")
+                .iter()
+                .find(|u| u.get_str("account_id") == Some(account_id));
+            let uid = usr.and_then(|u| u.get_str("id")).unwrap_or("");
+            let pid = usr.and_then(|u| u.get_str("public_id")).unwrap_or("");
+            let aid = usr.and_then(|u| u.get_str("admin_id")).unwrap_or("root");
+            let aname = if aid == "root" {
+                "مدیر ارشد (root)".to_owned()
+            } else {
+                s.array("admins")
+                    .iter()
+                    .find(|a| a.get_str("id") == Some(aid))
+                    .and_then(|a| a.get_str("display_name"))
+                    .unwrap_or(aid)
+                    .to_owned()
+            };
+            out.set("public_id", Json::from(pid));
+            out.set("presence", Json::from(if live_map.contains_key(uid) { "live" } else { "offline" }));
+            out.set("admin_name", Json::from(aname));
+        }
+    }
     HttpResponse::json(200, &out)
 }
 
@@ -795,6 +939,22 @@ fn handle_create_reseller(store: &SharedStore, req: &HttpRequest, actor_id: &str
     if display_name.eq_ignore_ascii_case("root") {
         return HttpResponse::error(400, "RESERVED_NAME", "نام root برای مدیر ارشد رزرو شده است.");
     }
+    {
+        let s = store.lock().unwrap();
+        if s.has_display_name("resellers", display_name, None) {
+            return HttpResponse::error(409, "NAME_EXISTS", "ریسلر دیگری با این نام قبلاً ثبت شده است.");
+        }
+        if s.is_email_taken(&email) {
+            return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
+        }
+    }
+    // Hash password & security code OUTSIDE the global store mutex so concurrent requests stay fast.
+    let pass_hash = match hash_secret(password) {
+        Ok(h) => h,
+        Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+    };
+    let (sec_code, sec_hash) = Store::generate_security_code("reseller").unwrap_or_default();
+
     let mut s = store.lock().unwrap();
     if s.has_display_name("resellers", display_name, None) {
         return HttpResponse::error(409, "NAME_EXISTS", "ریسلر دیگری با این نام قبلاً ثبت شده است.");
@@ -802,10 +962,6 @@ fn handle_create_reseller(store: &SharedStore, req: &HttpRequest, actor_id: &str
     if s.is_email_taken(&email) {
         return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
     }
-    let pass_hash = match hash_secret(password) {
-        Ok(h) => h,
-        Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
-    };
     let now = now_unix_secs();
     let acc_id = random_uuid_v4();
     let mut acc = Json::obj();
@@ -833,7 +989,9 @@ fn handle_create_reseller(store: &SharedStore, req: &HttpRequest, actor_id: &str
     res.set("created_at", Json::from(now));
     s.push("resellers", res.clone());
 
-    let sec_code = s.create_security_code("reseller", &res_id).unwrap_or_default();
+    if !sec_code.is_empty() {
+        s.insert_security_code_hashed("reseller", &res_id, &sec_code, sec_hash);
+    }
     s.audit(Some(actor_id), role, "reseller.created", &res_id, &req.remote_ip, Json::obj());
     let _ = s.save();
 
@@ -975,7 +1133,7 @@ fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, r
         Ok(b) => b,
         Err(r) => return r,
     };
-    let mut s = store.lock().unwrap();
+    let s = store.lock().unwrap();
     let (reseller_id, reseller_opt, reseller_name) = if role == "reseller" {
         match s
             .array("resellers")
@@ -1060,11 +1218,22 @@ fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, r
     if s.is_email_taken(&email) {
         return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
     }
+    drop(s);
 
+    // Hash password & security code OUTSIDE the global store mutex so concurrent requests stay fast.
     let pass_hash = match hash_secret(password) {
         Ok(h) => h,
         Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
     };
+    let (sec_code, sec_hash) = Store::generate_security_code("admin").unwrap_or_default();
+
+    let mut s = store.lock().unwrap();
+    if s.has_display_name("admins", display_name, None) {
+        return HttpResponse::error(409, "NAME_EXISTS", "مدیر دیگری با این نام قبلاً ثبت شده است.");
+    }
+    if s.is_email_taken(&email) {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
+    }
     let now = now_unix_secs();
     let acc_id = random_uuid_v4();
     let mut acc = Json::obj();
@@ -1094,7 +1263,9 @@ fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, r
     adm.set("created_at", Json::from(now));
     s.push("admins", adm.clone());
 
-    let sec_code = s.create_security_code("admin", &admin_id).unwrap_or_default();
+    if !sec_code.is_empty() {
+        s.insert_security_code_hashed("admin", &admin_id, &sec_code, sec_hash);
+    }
     s.audit(Some(actor_id), role, "admin.created", &admin_id, &req.remote_ip, Json::obj());
     let _ = s.save();
 
@@ -1161,6 +1332,7 @@ fn handle_list_users(store: &SharedStore, req: &HttpRequest, actor_id: &str, rol
     let s = store.lock().unwrap();
     let live_map = s.live_counts_map();
     let pid_filter = req.query_param("public_id");
+    let presence_filter = req.query_param("presence");
     let my_reseller_id = s
         .array("resellers")
         .iter()
@@ -1184,6 +1356,16 @@ fn handle_list_users(store: &SharedStore, req: &HttpRequest, actor_id: &str, rol
             _ => u.get_str("account_id") == Some(actor_id),
         })
         .filter(|u| pid_filter.map_or(true, |p| u.get_str("public_id") == Some(p)))
+        .filter(|u| {
+            let Some(pf) = presence_filter else { return true };
+            let uid = u.get_str("id").unwrap_or("");
+            let is_live = live_map.contains_key(uid);
+            match pf {
+                "live" => is_live,
+                "offline" => !is_live,
+                _ => true,
+            }
+        })
         .map(|u| {
             let mut o = u.clone();
             let uid = u.get_str("id").unwrap_or("");
@@ -1249,7 +1431,7 @@ fn handle_create_user(store: &SharedStore, req: &HttpRequest, actor_id: &str, ro
         );
     }
 
-    let mut s = store.lock().unwrap();
+    let s = store.lock().unwrap();
     let (admin_id, reseller_id, admin_name) = if role == "admin" {
         match s
             .array("admins")
@@ -1351,10 +1533,19 @@ fn handle_create_user(store: &SharedStore, req: &HttpRequest, actor_id: &str, ro
         Ok(pid) => pid,
         Err(e) => return HttpResponse::error(500, "ID_ALLOC_FAILED", &e),
     };
+    drop(s);
+
+    // Hash password & security code OUTSIDE the global store mutex so concurrent requests stay fast.
     let pass_hash = match hash_secret(password) {
         Ok(h) => h,
         Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
     };
+    let (sec_code, sec_hash) = Store::generate_security_code("user").unwrap_or_default();
+
+    let mut s = store.lock().unwrap();
+    if s.is_email_taken(&email) {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
+    }
     let now = now_unix_secs();
     let acc_id = random_uuid_v4();
     let mut acc = Json::obj();
@@ -1388,13 +1579,16 @@ fn handle_create_user(store: &SharedStore, req: &HttpRequest, actor_id: &str, ro
     user.set("created_at", Json::from(now));
     s.push("users", user.clone());
 
-    let sec_code = s.create_security_code("user", &user_id).unwrap_or_default();
+    if !sec_code.is_empty() {
+        s.insert_security_code_hashed("user", &user_id, &sec_code, sec_hash);
+    }
     s.audit(Some(actor_id), role, "user.created", &public_id, &req.remote_ip, Json::obj());
     let _ = s.save();
 
     user.set("full_name", Json::from(full_name));
     user.set("email", Json::from(email));
     user.set("admin_name", Json::from(admin_name));
+    user.set("presence", Json::from("offline"));
     user.set("security_code_once", Json::from(sec_code));
     HttpResponse::json(201, &user)
 }
@@ -1636,7 +1830,6 @@ fn handle_guest_heartbeat(store: &SharedStore, req: &HttpRequest) -> HttpRespons
             break;
         }
     }
-    let _ = s.save();
 
     let mut out = Json::obj();
     out.set("status", Json::from("live"));
@@ -1725,14 +1918,113 @@ fn handle_set_unattended(store: &SharedStore, req: &HttpRequest, dev_id: &str, a
     }
 }
 
-fn handle_list_sessions(store: &SharedStore, _actor_id: &str, role: &str) -> HttpResponse {
+fn handle_list_sessions(store: &SharedStore, actor_id: &str, role: &str) -> HttpResponse {
     if !matches!(role, "root_admin" | "reseller" | "admin") {
         return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
     }
     let s = store.lock().unwrap();
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(actor_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let my_admin_id = s
+        .array("admins")
+        .iter()
+        .find(|a| a.get_str("account_id") == Some(actor_id))
+        .and_then(|a| a.get_str("id"))
+        .map(|x| x.to_owned());
+    let items: Vec<Json> = s
+        .array("remote_sessions")
+        .iter()
+        .filter(|sess| match role {
+            "root_admin" => true,
+            "reseller" => my_reseller_id.as_deref() == sess.get_str("reseller_id"),
+            "admin" => my_admin_id.as_deref() == sess.get_str("admin_id"),
+            _ => false,
+        })
+        .cloned()
+        .collect();
     let mut out = Json::obj();
-    out.set("items", Json::Array(s.array("remote_sessions").to_vec()));
+    out.set("items", Json::Array(items));
     HttpResponse::json(200, &out)
+}
+
+fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let device_uid = body.get_str("device_uid").unwrap_or("").trim();
+    let device_token = body.get_str("device_token").unwrap_or("").trim();
+    let target_pid = body.get_str("target_public_id").unwrap_or("").trim();
+    if device_uid.is_empty() || device_token.is_empty() {
+        return HttpResponse::error(400, "VALIDATION_ERROR", "شناسه و توکن دستگاه الزامی هستند.");
+    }
+    if nr_proto::PublicId::parse(target_pid).is_err() {
+        return HttpResponse::error(400, "INVALID_PUBLIC_ID", "شناسه مقصد باید دقیقاً ۱۲ رقم باشد.");
+    }
+    let provided_hash = Store::hash_key(device_token);
+    let mut s = store.lock().unwrap();
+    let guest_user = match s
+        .array("users")
+        .iter()
+        .find(|u| u.get_str("device_uid") == Some(device_uid))
+        .cloned()
+    {
+        Some(u) => u,
+        None => return HttpResponse::error(403, "INVALID_DEVICE_TOKEN", "دستگاه ثبت نشده است."),
+    };
+    let stored_hash = guest_user.get_str("device_token_hash").unwrap_or("");
+    if stored_hash.is_empty()
+        || !nr_crypto::constant_time_eq(stored_hash.as_bytes(), provided_hash.as_bytes())
+    {
+        return HttpResponse::error(403, "INVALID_DEVICE_TOKEN", "توکن دستگاه نامعتبر است.");
+    }
+    let target_user = match s.array("users").iter().find(|u| u.get_str("public_id") == Some(target_pid)) {
+        Some(u) => u.clone(),
+        None => return HttpResponse::error(404, "PEER_NOT_FOUND", "دستگاه مقصد یافت نشد."),
+    };
+    let session_id_hex = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![1; 16]));
+    let relay_id = s
+        .array("relays")
+        .first()
+        .and_then(|r| r.get_str("node_code"))
+        .unwrap_or("local-relay-01")
+        .to_owned();
+    let now = now_unix_secs();
+    let expires_at = now + 120;
+    let max_bps = 10_485_760u64;
+    let sig_supporter = sign_ticket(&s.ticket_secret, &session_id_hex, "supporter", &relay_id, expires_at, max_bps);
+
+    let supporter_id = guest_user.get_str("public_id").unwrap_or(device_uid);
+    let mut rec = Json::obj();
+    rec.set("id", Json::from(session_id_hex.clone()));
+    rec.set("supporter_account_id", Json::from(format!("guest:{supporter_id}")));
+    rec.set("supportee_public_id", Json::from(target_pid));
+    rec.set("admin_id", Json::from(target_user.get_str("admin_id").unwrap_or("root")));
+    rec.set("reseller_id", Json::from(target_user.get_str("reseller_id").unwrap_or("root")));
+    rec.set("transport_mode", Json::from("p2p_or_relay"));
+    rec.set("relay_id", Json::from(relay_id.clone()));
+    rec.set("result", Json::from("active"));
+    rec.set("started_at", Json::from(now));
+    s.push("remote_sessions", rec);
+    s.audit(None, "guest", "session.guest_requested", target_pid, &req.remote_ip, Json::obj());
+    let _ = s.save();
+
+    let mut ticket = Json::obj();
+    ticket.set("session_id", Json::from(session_id_hex));
+    ticket.set("role", Json::from("supporter"));
+    ticket.set("relay_id", Json::from(relay_id));
+    ticket.set("expires_at", Json::from(expires_at));
+    ticket.set("max_bps", Json::from(max_bps));
+    ticket.set("signature", Json::from(sig_supporter));
+
+    let mut out = Json::obj();
+    out.set("ticket", ticket);
+    out.set("target_public_id", Json::from(target_pid));
+    HttpResponse::json(201, &out)
 }
 
 fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
@@ -2418,6 +2710,188 @@ fn handle_server_update_status(store: &SharedStore, role: &str) -> HttpResponse 
     HttpResponse::json(200, &out)
 }
 
+fn is_safe_release_filename(filename: &str) -> bool {
+    if filename.is_empty()
+        || filename.len() > 128
+        || filename.contains("..")
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return false;
+    }
+    let chars_ok = filename
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let lower = filename.to_ascii_lowercase();
+    let ext_ok = lower.ends_with(".exe")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".msi");
+    chars_ok && ext_ok
+}
+
+fn find_client_installer(store: &Store, mode: &str) -> Option<(String, std::path::PathBuf, u64)> {
+    let prefix = if mode == "admin" {
+        "nr-admin-setup-"
+    } else {
+        "nr-user-setup-"
+    };
+    let mut dirs = vec![store.releases_dir.clone()];
+    if let Ok(repo_dir) = std::env::var("NR_REPO_DIR") {
+        let t = repo_dir.trim();
+        if !t.is_empty() {
+            dirs.push(std::path::PathBuf::from(t).join("dist"));
+        }
+    }
+    dirs.push(std::path::PathBuf::from("dist"));
+
+    let mut matches: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with(prefix) && lower.ends_with(".exe") {
+                if let Ok(meta) = entry.metadata() {
+                    matches.push((name.to_owned(), path, meta.len()));
+                }
+            }
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    matches.into_iter().next()
+}
+
+fn handle_list_app_downloads(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let s = store.lock().unwrap();
+    let can_admin = req
+        .bearer_token()
+        .and_then(|tok| s.verify_access_token(tok))
+        .map(|(_, role)| matches!(role.as_str(), "root_admin" | "reseller" | "admin"))
+        .unwrap_or(false);
+
+    let mut apps = Vec::new();
+    let mut user_item = Json::obj();
+    user_item.set("mode", Json::from("user"));
+    user_item.set("label", Json::from("اپ کاربر (Windows)"));
+    user_item.set("download_url", Json::from("/api/v1/downloads/client/user"));
+    user_item.set("requires_auth", Json::from(false));
+    if let Some((name, _path, size)) = find_client_installer(&s, "user") {
+        user_item.set("available", Json::from(true));
+        user_item.set("filename", Json::from(name));
+        user_item.set("size_bytes", Json::from(size));
+    } else {
+        user_item.set("available", Json::from(false));
+        user_item.set("filename", Json::from(""));
+        user_item.set("size_bytes", Json::from(0u64));
+    }
+    apps.push(user_item);
+
+    if can_admin {
+        let mut admin_item = Json::obj();
+        admin_item.set("mode", Json::from("admin"));
+        admin_item.set("label", Json::from("اپ مدیر (Windows)"));
+        admin_item.set("download_url", Json::from("/api/v1/downloads/client/admin"));
+        admin_item.set("requires_auth", Json::from(true));
+        if let Some((name, _path, size)) = find_client_installer(&s, "admin") {
+            admin_item.set("available", Json::from(true));
+            admin_item.set("filename", Json::from(name));
+            admin_item.set("size_bytes", Json::from(size));
+        } else {
+            admin_item.set("available", Json::from(false));
+            admin_item.set("filename", Json::from(""));
+            admin_item.set("size_bytes", Json::from(0u64));
+        }
+        apps.push(admin_item);
+    }
+
+    let mut out = Json::obj();
+    out.set("apps", Json::Array(apps));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_download_client_app(store: &SharedStore, mode: &str) -> HttpResponse {
+    let found = {
+        let s = store.lock().unwrap();
+        find_client_installer(&s, mode)
+    };
+    let Some((filename, path, _size)) = found else {
+        let hint = if mode == "admin" {
+            "فایل نصاب مدیر (NR-Admin-Setup-*.exe) هنوز روی سرور آپلود نشده است."
+        } else {
+            "فایل نصاب کاربر (NR-User-Setup-*.exe) هنوز روی سرور آپلود نشده است."
+        };
+        return HttpResponse::error(404, "APP_NOT_UPLOADED", hint);
+    };
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let mut resp = HttpResponse::binary(&filename, bytes.clone());
+            resp.headers.push(("X-NR-SHA256".to_owned(), sha256_hex(&bytes)));
+            resp.headers.push(("Cache-Control".to_owned(), "no-store".to_owned()));
+            resp
+        }
+        Err(_) => HttpResponse::error(500, "READ_ERROR", "خطا در خواندن فایل نصاب."),
+    }
+}
+
+fn handle_upload_release_file(
+    store: &SharedStore,
+    req: &HttpRequest,
+    actor_id: &str,
+    role: &str,
+) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز به آپلود فایل است.");
+    }
+    let filename = req.query_param("filename").unwrap_or("").trim();
+    if !is_safe_release_filename(filename) {
+        return HttpResponse::error(
+            400,
+            "INVALID_FILENAME",
+            "نام فایل نامعتبر است (فقط حروف انگلیسی، عدد، - _ . و پسوند exe/tar.gz/zip/msi مجاز است).",
+        );
+    }
+    if req.body.is_empty() {
+        return HttpResponse::error(400, "EMPTY_FILE", "فایل ارسالی خالی است.");
+    }
+    let releases_dir = {
+        let s = store.lock().unwrap();
+        s.releases_dir.clone()
+    };
+    if let Err(e) = fs::create_dir_all(&releases_dir) {
+        return HttpResponse::error(500, "MKDIR_FAILED", &format!("ایجاد پوشهreleases ناموفق بود: {e}"));
+    }
+    let tmp = releases_dir.join(format!("{filename}.tmp"));
+    let dest = releases_dir.join(filename);
+    if let Err(e) = fs::write(&tmp, &req.body).and_then(|_| {
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&tmp, &dest)
+    }) {
+        return HttpResponse::error(500, "WRITE_FAILED", &format!("ذخیره فایل ناموفق بود: {e}"));
+    }
+    let sha = sha256_hex(&req.body);
+    let size = req.body.len() as u64;
+    {
+        let mut s = store.lock().unwrap();
+        s.audit(Some(actor_id), role, "release.uploaded", filename, &req.remote_ip, Json::obj());
+        let _ = s.save();
+    }
+    let mut out = Json::obj();
+    out.set("filename", Json::from(filename));
+    out.set("size_bytes", Json::from(size));
+    out.set("sha256", Json::from(sha));
+    out.set("download_url", Json::from(format!("/api/v1/updates/download/{filename}")));
+    HttpResponse::json(201, &out)
+}
+
 fn handle_update_download(store: &SharedStore, filename: &str) -> HttpResponse {
     if filename.contains("..") || filename.contains('/') || filename.contains('\\') || filename.is_empty() {
         return HttpResponse::error(400, "INVALID_FILENAME", "نام فایل نامعتبر است.");
@@ -2909,6 +3383,191 @@ mod tests {
             "root_admin",
         );
         assert_eq!(usr_dup.status, 409);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn role_scoped_stats_sessions_and_guest_session_request() {
+        let (store, root_id, dir) = test_store();
+
+        // Create two guest devices (no login, no admin)
+        let g1 = parse_resp(&handle_claim_device_id(
+            &store,
+            &json_req("POST", "/api/v1/devices/claim-id", r#"{"device_uid":"guest-device-0001","hostname":"PC-1"}"#),
+        ));
+        let g2 = parse_resp(&handle_claim_device_id(
+            &store,
+            &json_req("POST", "/api/v1/devices/claim-id", r#"{"device_uid":"guest-device-0002","hostname":"PC-2"}"#),
+        ));
+        let g1_tok = g1.get_str("device_token").unwrap().to_owned();
+        let g2_pid = g2.get_str("public_id").unwrap().to_owned();
+
+        // Guest device 1 can request a remote session to guest device 2 with NO login and NO admin
+        let gs_body = format!(
+            r#"{{"device_uid":"guest-device-0001","device_token":"{g1_tok}","target_public_id":"{g2_pid}"}}"#
+        );
+        let gs_resp = handle_guest_session_request(
+            &store,
+            &json_req("POST", "/api/v1/sessions/guest-request", &gs_body),
+        );
+        assert_eq!(gs_resp.status, 201);
+        assert!(parse_resp(&gs_resp).get("ticket").is_some());
+
+        // Seed two resellers, two admins, and users directly for fast scope testing
+        {
+            let mut s = store.lock().unwrap();
+            for (rid, r_acc, rname, aid, a_acc, aname, uid, u_acc, pid) in [
+                ("res-1", "racc-1", "ResOne", "adm-1", "aacc-1", "AdmOne", "usr-1", "uacc-1", "111111111111"),
+                ("res-2", "racc-2", "ResTwo", "adm-2", "aacc-2", "AdmTwo", "usr-2", "uacc-2", "222222222222"),
+            ] {
+                let mut r = Json::obj();
+                r.set("id", Json::from(rid));
+                r.set("account_id", Json::from(r_acc));
+                r.set("display_name", Json::from(rname));
+                r.set("email", Json::from(format!("{rid}@nr.test")));
+                r.set("max_admins", Json::from(5u32));
+                r.set("max_live_users", Json::from(50u32));
+                r.set("max_concurrent_sessions", Json::from(10u32));
+                r.set("is_active", Json::from(true));
+                s.push("resellers", r);
+
+                let mut a = Json::obj();
+                a.set("id", Json::from(aid));
+                a.set("account_id", Json::from(a_acc));
+                a.set("reseller_id", Json::from(rid));
+                a.set("display_name", Json::from(aname));
+                a.set("email", Json::from(format!("{aid}@nr.test")));
+                a.set("max_live_users", Json::from(20u32));
+                a.set("max_concurrent_sessions", Json::from(5u32));
+                a.set("allow_file_transfer", Json::from(true));
+                a.set("is_active", Json::from(true));
+                s.push("admins", a);
+
+                let mut u = Json::obj();
+                u.set("id", Json::from(uid));
+                u.set("account_id", Json::from(u_acc));
+                u.set("public_id", Json::from(pid));
+                u.set("admin_id", Json::from(aid));
+                u.set("reseller_id", Json::from(rid));
+                u.set("is_active", Json::from(true));
+                s.push("users", u);
+
+                let mut sess = Json::obj();
+                sess.set("id", Json::from(format!("sess-{rid}")));
+                sess.set("admin_id", Json::from(aid));
+                sess.set("reseller_id", Json::from(rid));
+                sess.set("result", Json::from("active"));
+                s.push("remote_sessions", sess);
+            }
+        }
+
+        // Root sees everything
+        let root_stats = parse_resp(&handle_stats_overview(&store, &root_id, "root_admin"));
+        assert_eq!(root_stats.get_u32("resellers_count"), Some(2));
+        assert_eq!(root_stats.get_u32("admins_count"), Some(2));
+        assert_eq!(root_stats.get_u32("users_count"), Some(4)); // 2 guests + 2 scoped
+
+        // Reseller 1 sees ONLY its own scope — no resellers_count, relays_count, or releases_count
+        let r1_stats = parse_resp(&handle_stats_overview(&store, "racc-1", "reseller"));
+        assert_eq!(r1_stats.get_str("reseller_name"), Some("ResOne"));
+        assert_eq!(r1_stats.get_u32("admins_count"), Some(1));
+        assert_eq!(r1_stats.get_u32("users_count"), Some(1));
+        assert_eq!(r1_stats.get_u32("active_sessions_count"), Some(1));
+        assert!(r1_stats.get("resellers_count").is_none());
+        assert!(r1_stats.get("relays_count").is_none());
+        assert!(r1_stats.get("releases_count").is_none());
+
+        // Admin 1 sees ONLY its own users + parent reseller name — no resellers_count or admins_count
+        let a1_stats = parse_resp(&handle_stats_overview(&store, "aacc-1", "admin"));
+        assert_eq!(a1_stats.get_str("admin_name"), Some("AdmOne"));
+        assert_eq!(a1_stats.get_str("reseller_name"), Some("ResOne"));
+        assert_eq!(a1_stats.get_u32("users_count"), Some(1));
+        assert_eq!(a1_stats.get_u32("active_sessions_count"), Some(1));
+        assert!(a1_stats.get("resellers_count").is_none());
+        assert!(a1_stats.get("admins_count").is_none());
+        assert!(a1_stats.get("relays_count").is_none());
+        assert!(a1_stats.get("releases_count").is_none());
+
+        // Admin 1 sessions list contains ONLY its own session
+        let a1_sess = parse_resp(&handle_list_sessions(&store, "aacc-1", "admin"));
+        assert_eq!(a1_sess.get("items").and_then(Json::as_array).unwrap().len(), 1);
+
+        // User 1 sees ONLY its own public_id and admin_name
+        let u1_stats = parse_resp(&handle_stats_overview(&store, "uacc-1", "user"));
+        assert_eq!(u1_stats.get_str("public_id"), Some("111111111111"));
+        assert_eq!(u1_stats.get_str("admin_name"), Some("AdmOne"));
+        assert!(u1_stats.get("users_count").is_none());
+        assert!(u1_stats.get("resellers_count").is_none());
+
+        // ?presence=live returns only the 2 live guest devices for root
+        let mut live_req = json_req("GET", "/api/v1/users", "");
+        live_req.query.insert("presence".to_owned(), "live".to_owned());
+        let live_users = parse_resp(&handle_list_users(&store, &live_req, &root_id, "root_admin"));
+        assert_eq!(live_users.get("items").and_then(Json::as_array).unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_app_upload_and_role_filtered_downloads() {
+        assert!(is_safe_release_filename("NR-User-Setup-0.1.0.exe"));
+        assert!(is_safe_release_filename("nr-server-0.2.0.tar.gz"));
+        assert!(!is_safe_release_filename("../evil.exe"));
+        assert!(!is_safe_release_filename("sub/file.exe"));
+        assert!(!is_safe_release_filename("script.sh"));
+
+        let (store, root_id, dir) = test_store();
+
+        // Non-root cannot upload
+        let mut deny_up = json_req("POST", "/api/v1/updates/upload", "");
+        deny_up.query.insert("filename".to_owned(), "NR-User-Setup-0.1.0.exe".to_owned());
+        deny_up.body = b"MZfake".to_vec();
+        assert_eq!(handle_upload_release_file(&store, &deny_up, "x", "admin").status, 403);
+
+        // Root uploads user and admin installers
+        let mut up_u = json_req("POST", "/api/v1/updates/upload", "");
+        up_u.query.insert("filename".to_owned(), "NR-User-Setup-0.1.0.exe".to_owned());
+        up_u.body = b"MZuser-installer-bytes".to_vec();
+        assert_eq!(handle_upload_release_file(&store, &up_u, &root_id, "root_admin").status, 201);
+
+        let mut up_a = json_req("POST", "/api/v1/updates/upload", "");
+        up_a.query.insert("filename".to_owned(), "NR-Admin-Setup-0.1.0.exe".to_owned());
+        up_a.body = b"MZadmin-installer-bytes".to_vec();
+        assert_eq!(handle_upload_release_file(&store, &up_a, &root_id, "root_admin").status, 201);
+
+        // Unauthenticated listing returns ONLY user app
+        let anon_list = parse_resp(&handle_list_app_downloads(&store, &json_req("GET", "/api/v1/downloads/apps", "")));
+        let anon_apps = anon_list.get("apps").and_then(Json::as_array).unwrap();
+        assert_eq!(anon_apps.len(), 1);
+        assert_eq!(anon_apps[0].get_str("mode"), Some("user"));
+        assert_eq!(anon_apps[0].get_bool("available"), Some(true));
+
+        // Root Bearer token listing returns BOTH user and admin apps
+        let root_tok = store
+            .lock()
+            .unwrap()
+            .issue_tokens(&root_id, "root_admin", "127.0.0.1", "test")
+            .unwrap()
+            .get_str("access_token")
+            .unwrap()
+            .to_owned();
+        let mut auth_list_req = json_req("GET", "/api/v1/downloads/apps", "");
+        auth_list_req
+            .headers
+            .insert("authorization".to_owned(), format!("Bearer {root_tok}"));
+        let auth_list = parse_resp(&handle_list_app_downloads(&store, &auth_list_req));
+        let auth_apps = auth_list.get("apps").and_then(Json::as_array).unwrap();
+        assert_eq!(auth_apps.len(), 2);
+        assert!(auth_apps.iter().any(|a| a.get_str("mode") == Some("admin") && a.get_bool("available") == Some(true)));
+
+        // Direct download serves exact bytes
+        let dl_u = handle_download_client_app(&store, "user");
+        assert_eq!(dl_u.status, 200);
+        assert_eq!(dl_u.body, b"MZuser-installer-bytes");
+        let dl_a = handle_download_client_app(&store, "admin");
+        assert_eq!(dl_a.status, 200);
+        assert_eq!(dl_a.body, b"MZadmin-installer-bytes");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -91,7 +91,7 @@ fn main() {
 }
 
 fn handle_connection(mut stream: TcpStream, store: Arc<Mutex<Store>>) {
-    let req = match read_request(&mut stream, 4 * 1024 * 1024) {
+    let req = match read_request(&mut stream, 16 * 1024 * 1024) {
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err(_) => {

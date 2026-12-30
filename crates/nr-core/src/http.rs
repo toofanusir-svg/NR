@@ -65,12 +65,15 @@ impl HttpResponse {
 
     pub fn json(status: u16, json: &nr_proto::json::Json) -> Self {
         let reason = status_reason(status);
-        Self::new(
+        let mut resp = Self::new(
             status,
             reason,
             "application/json; charset=utf-8",
             json.to_json_string().into_bytes(),
-        )
+        );
+        resp.headers.push(("Cache-Control".to_owned(), "no-store, no-cache, must-revalidate".to_owned()));
+        resp.headers.push(("Pragma".to_owned(), "no-cache".to_owned()));
+        resp
     }
 
     pub fn error(status: u16, code: &str, message: &str) -> Self {

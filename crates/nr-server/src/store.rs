@@ -145,7 +145,7 @@ impl Store {
 
     pub fn save(&self) -> Result<(), String> {
         let tmp = self.path.with_extension("json.tmp");
-        let content = self.data.to_pretty_string();
+        let content = self.data.to_json_string();
         fs::write(&tmp, content.as_bytes()).map_err(|e| format!("write temp store: {e}"))?;
         if self.path.exists() {
             let _ = fs::remove_file(&self.path);
@@ -321,13 +321,8 @@ impl Store {
         None
     }
 
-    pub fn create_security_code(&mut self, scope: &str, owner_id: &str) -> Result<String, String> {
-        // Deactivate previous codes for this owner+scope
-        for c in self.array_mut("security_codes") {
-            if c.get_str("scope") == Some(scope) && c.get_str("owner_id") == Some(owner_id) {
-                c.set("is_active", Json::from(false));
-            }
-        }
+    /// Generates a random security code string and its PBKDF2 hash WITHOUT holding the store lock.
+    pub fn generate_security_code(scope: &str) -> Result<(String, String), String> {
         let raw = random_bytes(10).map_err(|e| e.to_string())?;
         let prefix = match scope {
             "reseller" => "NR-R",
@@ -336,6 +331,15 @@ impl Store {
         };
         let plain = format!("{prefix}-{}", hex_encode(&raw).to_uppercase());
         let code_hash = hash_secret(&plain).map_err(|e| e.to_string())?;
+        Ok((plain, code_hash))
+    }
+
+    pub fn insert_security_code_hashed(&mut self, scope: &str, owner_id: &str, plain: &str, code_hash: String) {
+        for c in self.array_mut("security_codes") {
+            if c.get_str("scope") == Some(scope) && c.get_str("owner_id") == Some(owner_id) {
+                c.set("is_active", Json::from(false));
+            }
+        }
         let mut entry = Json::obj();
         entry.set("id", Json::from(random_uuid_v4()));
         entry.set("scope", Json::from(scope));
@@ -345,6 +349,11 @@ impl Store {
         entry.set("is_active", Json::from(true));
         entry.set("created_at", Json::from(now_unix_secs()));
         self.push("security_codes", entry);
+    }
+
+    pub fn create_security_code(&mut self, scope: &str, owner_id: &str) -> Result<String, String> {
+        let (plain, code_hash) = Self::generate_security_code(scope)?;
+        self.insert_security_code_hashed(scope, owner_id, &plain, code_hash);
         Ok(plain)
     }
 
