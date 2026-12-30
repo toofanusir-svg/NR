@@ -469,7 +469,7 @@ fn start_host_share(
                         }
                     }
                     if let Some(p) = j.get_str("protocol") {
-                        if matches!(p, "video_stream" | "vnc_frame") {
+                        if matches!(p, "video_stream" | "vnc_frame" | "rdp") {
                             let mut pl = in_protocol.lock().unwrap();
                             if *pl != p {
                                 *pl = p.to_owned();
@@ -502,6 +502,13 @@ fn start_host_share(
             };
             let q = quality.lock().unwrap().clone();
             let p = protocol.lock().unwrap().clone();
+            if p == "rdp" {
+                let mut st = state.lock().unwrap();
+                st.share_status = "حالت RDP فعال است (منتظر اتصال mstsc.exe)".to_owned();
+                drop(st);
+                thread::sleep(Duration::from_millis(400));
+                continue;
+            }
             let prof = desktop::profile_for(&q, &p);
             match desktop::capture_screen_jpeg(prof.max_width, prof.jpeg_quality) {
                 Ok((w, h, jpeg)) => {
@@ -914,6 +921,45 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
         ("POST", "/local/session-end") => {
             proxy_pass(&state, "POST", "/api/v1/sessions/end", None, Some(req.body_str()))
         }
+        ("POST", "/local/rdp-launch") => match json::parse(req.body_str()) {
+            Ok(b) => {
+                let host = b.get_str("host").unwrap_or("").trim();
+                let port = b.get_str("port").unwrap_or("3389").trim();
+                let safe_host = !host.is_empty()
+                    && host.len() <= 128
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+                let safe_port = !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+                if !safe_host || !safe_port {
+                    HttpResponse::error(400, "INVALID_RDP_TARGET", "آدرس IP یا پورت RDP نامعتبر است.")
+                } else {
+                    let target = if host.contains(':') {
+                        host.to_owned()
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    #[cfg(windows)]
+                    {
+                        match Command::new("mstsc.exe").arg(format!("/v:{target}")).spawn() {
+                            Ok(_) => {
+                                let mut o = Json::obj();
+                                o.set("launched", Json::from(true));
+                                o.set("target", Json::from(target));
+                                HttpResponse::json(200, &o)
+                            }
+                            Err(e) => HttpResponse::error(500, "RDP_LAUNCH_FAILED", &format!("اجرای mstsc.exe ناموفق بود: {e}")),
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = target;
+                        HttpResponse::error(400, "WINDOWS_ONLY", "اجرای مستقیم mstsc.exe فقط روی ویندوز پشتیبانی می‌شود.")
+                    }
+                }
+            }
+            Err(_) => HttpResponse::error(400, "INVALID_JSON", "JSON نامعتبر است."),
+        },
         ("GET", "/local/users") => {
             proxy_pass(&state, "GET", "/api/v1/users", bearer.as_deref(), None)
         }
@@ -1052,6 +1098,7 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
       <select id="protocol" title="پروتکل انتقال تصویر">
         <option value="video_stream">استریم ویدیویی (MJPEG Live)</option>
         <option value="vnc_frame">فریمی (VNC Snapshot)</option>
+        <option value="rdp">RDP (دسکتاپ ریموت ویندوز)</option>
       </select>
       <select id="quality">
         <option value="balanced">متعادل (Balanced)</option>
@@ -1097,6 +1144,7 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
       <select id="viewerProtocol" onchange="changeViewerProtocol(this.value)">
         <option value="video_stream">استریم ویدیویی</option>
         <option value="vnc_frame">فریمی (VNC)</option>
+        <option value="rdp">RDP (mstsc.exe)</option>
       </select>
       <select id="viewerQuality" onchange="changeViewerQuality(this.value)">
         <option value="speed_priority">اولویت سرعت (۱ مگابیت)</option>
@@ -1111,6 +1159,19 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
   </div>
   <div id="viewerStage" tabindex="0">
     <img id="remoteScreen" class="hidden" draggable="false" alt="Remote Screen" />
+    <div id="rdpPanel" class="card hidden" style="max-width:460px;text-align:center">
+      <h3 style="margin-top:0">اتصال از طریق پروتکل RDP ویندوز</h3>
+      <p class="muted">برای اتصال بومی با کیفیت کامل ویندوز، روی دکمه زیر کلیک کنید (لازم است Remote Desktop روی سیستم مقصد فعال و پورت 3389 در دسترس باشد).</p>
+      <div class="row" style="justify-content:center;margin:12px 0">
+        <input id="rdpHost" placeholder="IP یا نام میزبان مقصد" style="direction:ltr;min-width:190px" />
+        <input id="rdpPort" value="3389" style="direction:ltr;width:85px" />
+      </div>
+      <div class="row" style="justify-content:center">
+        <button class="ok" onclick="launchRdp()">اجرای Remote Desktop ویندوز (mstsc.exe)</button>
+        <button class="sec" onclick="changeViewerProtocol('video_stream')">بازگشت به استریم ویدیویی</button>
+      </div>
+      <div id="rdpOut" class="muted" style="margin-top:10px;font-size:13px"></div>
+    </div>
     <div id="viewerWait" class="muted" style="font-size:18px">در انتظار تأیید طرف مقابل برای اشتراک صفحه...</div>
   </div>
 </div>
@@ -1271,13 +1332,36 @@ function activateViewerTransport() {{
   if (VIEW_TIMER) {{ clearTimeout(VIEW_TIMER); VIEW_TIMER = null; }}
   if (STATUS_TIMER) {{ clearInterval(STATUS_TIMER); STATUS_TIMER = null; }}
   STREAM_ACTIVE = false;
+  document.getElementById('rdpPanel').classList.add('hidden');
   if (!VIEW_SESSION) return;
-  if (VIEW_SESSION.proto === 'video_stream') {{
+  if (VIEW_SESSION.proto === 'rdp') {{
+    document.getElementById('remoteScreen').classList.add('hidden');
+    document.getElementById('viewerWait').classList.add('hidden');
+    document.getElementById('rdpPanel').classList.remove('hidden');
+    document.getElementById('viewerStatus').className = 'ok';
+    document.getElementById('viewerStatus').textContent = 'حالت RDP آماده';
+    fetch('/local/session-status?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok), {{cache:'no-store'}})
+      .then(r => r.json()).then(d => {{
+        if (d.target_ip) document.getElementById('rdpHost').value = d.target_ip;
+      }}).catch(()=>{{}});
+  }} else if (VIEW_SESSION.proto === 'video_stream') {{
     pollStreamStatus();
     STATUS_TIMER = setInterval(pollStreamStatus, 1000);
   }} else {{
     pollFrameLoop();
   }}
+}}
+async function launchRdp() {{
+  const out = document.getElementById('rdpOut');
+  const host = document.getElementById('rdpHost').value.trim();
+  const port = document.getElementById('rdpPort').value.trim() || '3389';
+  if (!host) {{ out.className = 'err'; out.textContent = 'آدرس IP مقصد را وارد کنید.'; return; }}
+  try {{
+    const r = await fetch('/local/rdp-launch', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{host, port}})}});
+    const d = await r.json();
+    out.className = r.ok ? 'ok' : 'err';
+    out.textContent = r.ok ? ('mstsc.exe برای ' + d.target + ' اجرا شد.') : ((d.error && d.error.message) || 'خطا');
+  }} catch (e) {{ out.className = 'err'; out.textContent = e.message; }}
 }}
 async function pollStreamStatus() {{
   if (!VIEW_SESSION) return;

@@ -95,7 +95,7 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
         <button id="btnCreateReseller" onclick="createReseller()">ایجاد ریسلر</button>
       </div>
       <div id="rCodeOut" style="margin-top:8px;color:var(--ok)"></div>
-      <table><thead><tr><th>نام</th><th>شناسه</th><th>ایمیل</th><th>مدیران</th><th>زنده</th><th>نشست</th><th>وضعیت</th></tr></thead><tbody id="resellersBody"></tbody></table>
+      <table><thead><tr><th>نام</th><th>شناسه</th><th>ایمیل</th><th>مدیران</th><th>زنده</th><th>نشست</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody id="resellersBody"></tbody></table>
     </div>
 
     <div id="tab-admins" class="card hidden">
@@ -111,7 +111,7 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
         <button id="btnCreateAdmin" onclick="createAdmin()">ایجاد مدیر</button>
       </div>
       <div id="aCodeOut" style="margin-top:8px;color:var(--ok)"></div>
-      <table><thead><tr><th>نام</th><th>شناسه</th><th>ریسلر</th><th>ایمیل</th><th>زنده</th><th>نشست</th><th>فایل</th><th>وضعیت</th></tr></thead><tbody id="adminsBody"></tbody></table>
+      <table><thead><tr><th>نام</th><th>شناسه</th><th>ریسلر</th><th>ایمیل</th><th>زنده</th><th>نشست</th><th>فایل</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody id="adminsBody"></tbody></table>
     </div>
 
     <div id="tab-users" class="card hidden">
@@ -133,7 +133,7 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
         <button id="btnCreateUser" onclick="createUser()">ایجاد کاربر</button>
       </div>
       <div id="uCodeOut" style="margin-top:8px;color:var(--ok)"></div>
-      <table><thead><tr><th>نام</th><th>ایمیل</th><th>شناسه ۱۲ رقمی</th><th>وضعیت اتصال</th><th>مدیر</th><th>فعال</th></tr></thead><tbody id="usersBody"></tbody></table>
+      <table><thead><tr><th>نام</th><th>ایمیل</th><th>شناسه ۱۲ رقمی</th><th>وضعیت اتصال</th><th>مدیر</th><th>فعال</th><th>عملیات</th></tr></thead><tbody id="usersBody"></tbody></table>
     </div>
 
     <div id="tab-updates" class="card hidden">
@@ -205,6 +205,15 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
       </div>
       <div id="profileOut" style="margin-top:10px;font-size:13px"></div>
     </div>
+  </div>
+</div>
+<div id="entityModal" class="hidden" style="position:fixed;inset:0;background:rgba(4,8,18,.82);z-index:999;display:flex;align-items:center;justify-content:center;padding:16px">
+  <div class="card" style="width:100%;max-width:560px;max-height:90vh;overflow:auto;margin:0">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <h3 id="entityModalTitle" style="margin:0">پروفایل</h3>
+      <button class="sec" onclick="closeEntityModal()">بستن</button>
+    </div>
+    <div id="entityModalBody"></div>
   </div>
 </div>
 <div id="toast"></div>
@@ -323,12 +332,12 @@ function renderStats(s) {
 }
 function renderResellers() {
   const items = CACHE.resellers;
-  document.getElementById('resellersBody').innerHTML = items.map(x=>`<tr><td>${esc(x.display_name)}</td><td><code title="${esc(x.id)}">${esc((x.id||'').slice(0,8))}</code></td><td>${esc(x.email)}</td><td>${x.used_admins||0}/${x.max_admins}</td><td>${x.allocated_live||0}/${x.max_live_users}</td><td>${x.allocated_sessions||0}/${x.max_concurrent_sessions}</td><td><span class="badge ${x.is_active?'ok':'err'}">${x.is_active?'فعال':'غیرفعال'}</span></td></tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted)">موردی ثبت نشده است</td></tr>';
+  document.getElementById('resellersBody').innerHTML = items.map(x=>`<tr><td>${esc(x.display_name)}</td><td><code title="${esc(x.id)}">${esc((x.id||'').slice(0,8))}</code></td><td>${esc(x.email)}</td><td>${x.used_admins||0}/${x.max_admins}</td><td>${x.allocated_live||0}/${x.max_live_users}</td><td>${x.allocated_sessions||0}/${x.max_concurrent_sessions}</td><td><span class="badge ${x.is_active?'ok':'err'}">${x.is_active?'فعال':'غیرفعال'}</span></td><td class="row" style="gap:4px"><button class="sec" onclick="openProfile('reseller','${esc(x.id)}')">پروفایل</button><button class="sec" onclick="openEdit('reseller','${esc(x.id)}')">ویرایش</button><button class="danger" onclick="deleteEntity('reseller','${esc(x.id)}','${esc(x.display_name)}')">حذف</button></td></tr>`).join('') || '<tr><td colspan="8" style="color:var(--muted)">موردی ثبت نشده است</td></tr>';
   document.getElementById('resellerOptions').innerHTML = (ME_ROLE === 'root_admin' ? '<option value="root">مدیر ارشد (root)</option>' : '') + items.map(x=>`<option value="${esc(x.display_name)}">${esc(x.email)}</option>`).join('');
 }
 function renderAdmins() {
   const items = CACHE.admins;
-  document.getElementById('adminsBody').innerHTML = items.map(x=>`<tr><td>${esc(x.display_name)}</td><td><code title="${esc(x.id)}">${esc((x.id||'').slice(0,8))}</code></td><td>${esc(x.reseller_name || (x.reseller_id==='root'?'مدیر ارشد (root)':x.reseller_id))}</td><td>${esc(x.email)}</td><td>${x.max_live_users}</td><td>${x.max_concurrent_sessions}</td><td>${x.allow_file_transfer?'مجاز':'بسته'}</td><td><span class="badge ${x.is_active?'ok':'err'}">${x.is_active?'فعال':'غیرفعال'}</span></td></tr>`).join('') || '<tr><td colspan="8" style="color:var(--muted)">موردی ثبت نشده است</td></tr>';
+  document.getElementById('adminsBody').innerHTML = items.map(x=>`<tr><td>${esc(x.display_name)}</td><td><code title="${esc(x.id)}">${esc((x.id||'').slice(0,8))}</code></td><td>${esc(x.reseller_name || (x.reseller_id==='root'?'مدیر ارشد (root)':x.reseller_id))}</td><td>${esc(x.email)}</td><td>${x.max_live_users}</td><td>${x.max_concurrent_sessions}</td><td>${x.allow_file_transfer?'مجاز':'بسته'}</td><td><span class="badge ${x.is_active?'ok':'err'}">${x.is_active?'فعال':'غیرفعال'}</span></td><td class="row" style="gap:4px"><button class="sec" onclick="openProfile('admin','${esc(x.id)}')">پروفایل</button><button class="sec" onclick="openEdit('admin','${esc(x.id)}')">ویرایش</button><button class="danger" onclick="deleteEntity('admin','${esc(x.id)}','${esc(x.display_name)}')">حذف</button></td></tr>`).join('') || '<tr><td colspan="9" style="color:var(--muted)">موردی ثبت نشده است</td></tr>';
   document.getElementById('adminOptions').innerHTML = (ME_ROLE === 'root_admin' ? '<option value="root">مدیر ارشد (root)</option>' : '') + items.map(x=>`<option value="${esc(x.display_name)}">${esc(x.email)}</option>`).join('');
 }
 function renderUsers() {
@@ -338,7 +347,141 @@ function renderUsers() {
   document.getElementById('btnFilterAll').style.borderColor = USERS_FILTER === 'all' ? 'var(--accent)' : 'var(--border)';
   document.getElementById('btnFilterLive').style.borderColor = USERS_FILTER === 'live' ? 'var(--ok)' : 'var(--border)';
   const shown = USERS_FILTER === 'live' ? all.filter(x => x.presence === 'live') : all;
-  document.getElementById('usersBody').innerHTML = shown.map(x=>`<tr><td>${esc(x.full_name||'')}</td><td>${esc(x.email||'')}</td><td><code>${esc(x.public_id)}</code></td><td><span class="badge ${x.presence==='live'?'ok':''}">${x.presence==='live'?'آنلاین':'آفلاین'}</span></td><td>${esc(x.admin_name || (x.admin_id==='root'?'مدیر ارشد (root)':(x.admin_id||'').slice(0,8)))}</td><td>${x.is_active?'بله':'خیر'}</td></tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted)">کاربری یافت نشد</td></tr>';
+  document.getElementById('usersBody').innerHTML = shown.map(x=>`<tr><td>${esc(x.full_name||'')}</td><td>${esc(x.email||'')}</td><td><code>${esc(x.public_id)}</code></td><td><span class="badge ${x.presence==='live'?'ok':''}">${x.presence==='live'?'آنلاین':'آفلاین'}</span></td><td>${esc(x.admin_name || (x.admin_id==='root'?'مدیر ارشد (root)':(x.admin_id||'').slice(0,8)))}</td><td>${x.is_active?'بله':'خیر'}</td><td class="row" style="gap:4px"><button class="sec" onclick="openProfile('user','${esc(x.id)}')">پروفایل</button><button class="sec" onclick="openEdit('user','${esc(x.id)}')">ویرایش</button><button class="danger" onclick="deleteEntity('user','${esc(x.id)}','${esc(x.full_name||x.public_id)}')">حذف</button></td></tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted)">کاربری یافت نشد</td></tr>';
+}
+function closeEntityModal() { document.getElementById('entityModal').classList.add('hidden'); }
+function entityUrl(kind, id) {
+  return '/api/v1/' + (kind === 'reseller' ? 'resellers' : kind === 'admin' ? 'admins' : 'users') + '/' + encodeURIComponent(id);
+}
+async function openProfile(kind, id) {
+  try {
+    const d = await api(entityUrl(kind, id));
+    const title = kind === 'reseller' ? 'پروفایل ریسلر' : kind === 'admin' ? 'پروفایل مدیر' : 'پروفایل کاربر';
+    document.getElementById('entityModalTitle').textContent = title;
+    const rows = [
+      ['شناسه', '<code>' + esc(d.id) + '</code>'],
+      ['نام', esc(d.display_name || d.full_name || '—')],
+      ['ایمیل', '<code>' + esc(d.email || '—') + '</code>'],
+      ['وضعیت', d.is_active ? '<span class="badge ok">فعال</span>' : '<span class="badge err">غیرفعال</span>'],
+    ];
+    if (d.phone) rows.push(['تلفن', '<code>' + esc(d.phone) + '</code>']);
+    if (d.telegram) rows.push(['تلگرام', '<code>' + esc(d.telegram) + '</code>']);
+    if (kind === 'reseller') {
+      rows.push(['مدیران فعال/سقف', (d.used_admins||0) + ' / ' + (d.max_admins||0)]);
+      rows.push(['کاربران زیرمجموعه', d.users_count || 0]);
+      rows.push(['سهمیه زنده', (d.allocated_live||0) + ' / ' + (d.max_live_users||0)]);
+      rows.push(['سهمیه نشست', (d.allocated_sessions||0) + ' / ' + (d.max_concurrent_sessions||0)]);
+    } else if (kind === 'admin') {
+      rows.push(['ریسلر بالادستی', esc(d.reseller_name || d.reseller_id)]);
+      rows.push(['کاربران من / آنلاین', (d.users_count||0) + ' / ' + (d.live_users_count||0)]);
+      rows.push(['سقف کاربران زنده', d.max_live_users || 0]);
+      rows.push(['سقف نشست هم‌زمان', d.max_concurrent_sessions || 0]);
+      rows.push(['انتقال فایل', d.allow_file_transfer ? 'مجاز' : 'بسته']);
+      rows.push(['کلیپ‌بورد', d.allow_clipboard ? 'مجاز' : 'بسته']);
+    } else {
+      rows.push(['شناسه ۱۲ رقمی', '<code>' + esc(d.public_id) + '</code>']);
+      rows.push(['وضعیت اتصال', d.presence === 'live' ? '<span class="badge ok">آنلاین</span>' : 'آفلاین']);
+      rows.push(['نوع', d.is_guest ? 'مهمان (بدون ورود)' : 'ثبت‌شده']);
+      rows.push(['مدیر', esc(d.admin_name || d.admin_id)]);
+      rows.push(['ریسلر', esc(d.reseller_name || d.reseller_id)]);
+      if (d.last_ip) rows.push(['آخرین IP', '<code>' + esc(d.last_ip) + '</code>']);
+    }
+    const rotateBtn = (kind === 'reseller' || kind === 'admin')
+      ? `<button class="sec" onclick="rotateEntityCode('${kind}','${esc(d.id)}')">صدور کد امنیتی جدید</button>` : '';
+    document.getElementById('entityModalBody').innerHTML =
+      '<table>' + rows.map(([k,v]) => `<tr><th style="width:160px;color:var(--muted)">${k}</th><td>${v}</td></tr>`).join('') + '</table>' +
+      '<div id="modalCodeOut" style="margin-top:8px;color:var(--ok)"></div>' +
+      `<div class="row" style="margin-top:14px"><button onclick="openEdit('${kind}','${esc(d.id)}')">ویرایش</button>${rotateBtn}<button class="danger" onclick="deleteEntity('${kind}','${esc(d.id)}','${esc(d.display_name||d.full_name||d.public_id)}',true)">حذف</button></div>`;
+    document.getElementById('entityModal').classList.remove('hidden');
+  } catch (e) { toast(e.message); }
+}
+async function rotateEntityCode(kind, id) {
+  try {
+    const d = await api(entityUrl(kind, id) + '/rotate-code', { method: 'POST' });
+    document.getElementById('modalCodeOut').innerHTML = 'کد امنیتی جدید (یک‌بارمصرف): <code>' + esc(d.security_code_once) + '</code>';
+    toast('کد امنیتی جدید صادر شد');
+  } catch (e) { toast(e.message); }
+}
+async function openEdit(kind, id) {
+  try {
+    const d = await api(entityUrl(kind, id));
+    const title = kind === 'reseller' ? 'ویرایش ریسلر' : kind === 'admin' ? 'ویرایش مدیر' : 'ویرایش کاربر';
+    document.getElementById('entityModalTitle').textContent = title;
+    let fields = `<div style="display:grid;gap:10px">`;
+    if (kind === 'reseller') {
+      fields += `<label class="muted">نام ریسلر</label><input id="edName" value="${esc(d.display_name||'')}" />`;
+      fields += `<label class="muted">سقف مدیران</label><input id="edMaxA" type="number" value="${d.max_admins||5}" />`;
+      fields += `<label class="muted">سقف کاربران زنده</label><input id="edMaxL" type="number" value="${d.max_live_users||100}" />`;
+      fields += `<label class="muted">سقف نشست هم‌زمان</label><input id="edMaxS" type="number" value="${d.max_concurrent_sessions||20}" />`;
+    } else if (kind === 'admin') {
+      fields += `<label class="muted">نام مدیر</label><input id="edName" value="${esc(d.display_name||'')}" />`;
+      fields += `<label class="muted">سقف کاربران زنده</label><input id="edMaxL" type="number" value="${d.max_live_users||20}" />`;
+      fields += `<label class="muted">سقف نشست هم‌زمان</label><input id="edMaxS" type="number" value="${d.max_concurrent_sessions||5}" />`;
+      fields += `<label><input id="edFile" type="checkbox" ${d.allow_file_transfer?'checked':''}/> اجازه انتقال فایل</label>`;
+      fields += `<label><input id="edClip" type="checkbox" ${d.allow_clipboard?'checked':''}/> اجازه کلیپ‌بورد</label>`;
+      fields += `<label class="muted">رمز جدید (اختیاری، حداقل ۱۰ کاراکتر)</label><input id="edPass" type="password" placeholder="در صورت خالی ماندن تغییر نمی‌کند" />`;
+    } else {
+      fields += `<label class="muted">نام کاربر</label><input id="edName" value="${esc(d.full_name||'')}" />`;
+      if (['root_admin','reseller'].includes(ME_ROLE)) {
+        fields += `<label class="muted">مدیر (نام، شناسه یا root)</label><input id="edAdmin" list="adminOptions" value="${esc(d.admin_name||d.admin_id||'')}" />`;
+      }
+      fields += `<label class="muted">تلفن</label><input id="edPhone" value="${esc(d.phone||'')}" style="direction:ltr" />`;
+      fields += `<label class="muted">تلگرام</label><input id="edTg" value="${esc(d.telegram||'')}" style="direction:ltr" />`;
+      if (!d.is_guest) {
+        fields += `<label class="muted">رمز جدید (اختیاری، حداقل ۱۰ کاراکتر)</label><input id="edPass" type="password" placeholder="در صورت خالی ماندن تغییر نمی‌کند" />`;
+      }
+    }
+    fields += `<label><input id="edActive" type="checkbox" ${d.is_active?'checked':''}/> فعال</label>`;
+    fields += `<button onclick="saveEdit('${kind}','${esc(d.id)}')">ذخیره تغییرات</button></div>`;
+    document.getElementById('entityModalBody').innerHTML = fields;
+    document.getElementById('entityModal').classList.remove('hidden');
+  } catch (e) { toast(e.message); }
+}
+async function saveEdit(kind, id) {
+  try {
+    const body = { is_active: document.getElementById('edActive').checked };
+    if (kind === 'reseller') {
+      body.display_name = document.getElementById('edName').value;
+      body.max_admins = +document.getElementById('edMaxA').value;
+      body.max_live_users = +document.getElementById('edMaxL').value;
+      body.max_concurrent_sessions = +document.getElementById('edMaxS').value;
+    } else if (kind === 'admin') {
+      body.display_name = document.getElementById('edName').value;
+      body.max_live_users = +document.getElementById('edMaxL').value;
+      body.max_concurrent_sessions = +document.getElementById('edMaxS').value;
+      body.allow_file_transfer = document.getElementById('edFile').checked;
+      body.allow_clipboard = document.getElementById('edClip').checked;
+      const pw = document.getElementById('edPass').value;
+      if (pw) body.password = pw;
+    } else {
+      body.full_name = document.getElementById('edName').value;
+      const admEl = document.getElementById('edAdmin');
+      if (admEl) body.admin_id = admEl.value;
+      body.phone = document.getElementById('edPhone').value;
+      body.telegram = document.getElementById('edTg').value;
+      const pwEl = document.getElementById('edPass');
+      if (pwEl && pwEl.value) body.password = pwEl.value;
+    }
+    await api(entityUrl(kind, id), { method: 'PATCH', body: JSON.stringify(body) });
+    toast('تغییرات ذخیره شد');
+    closeEntityModal();
+    await loadTab(ACTIVE_TAB);
+  } catch (e) { toast(e.message); }
+}
+async function deleteEntity(kind, id, label, fromModal) {
+  const msg = kind === 'reseller'
+    ? 'ریسلر «' + label + '» حذف شود؟ (مدیران زیرمجموعه به root منتقل می‌شوند)'
+    : kind === 'admin'
+      ? 'مدیر «' + label + '» حذف شود؟ (کاربران زیرمجموعه به root منتقل می‌شوند)'
+      : 'کاربر «' + label + '» حذف شود؟ (شناسه ۱۲ رقمی بازنشسته می‌شود)';
+  if (!confirm(msg)) return;
+  try {
+    const suffix = kind === 'reseller' ? '?force=1' : '';
+    await api(entityUrl(kind, id) + suffix, { method: 'DELETE' });
+    toast('حذف انجام شد');
+    if (fromModal) closeEntityModal();
+    await loadTab(ACTIVE_TAB);
+  } catch (e) { toast(e.message); }
 }
 function setUsersFilter(f) { USERS_FILTER = f; renderUsers(); }
 async function loadOverview() {

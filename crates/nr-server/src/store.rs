@@ -19,9 +19,10 @@ use std::sync::{Arc, Mutex};
 pub struct LiveSession {
     pub session_id: String,
     pub target_public_id: String,
+    pub target_ip: String,
     pub from_label: String,
     pub quality: String,
-    pub protocol: String, // "vnc_frame" | "video_stream"
+    pub protocol: String, // "video_stream" | "vnc_frame" | "rdp"
     pub supporter_token: String,
     pub supportee_token: String,
     pub state: String, // "pending" | "active" | "rejected" | "ended"

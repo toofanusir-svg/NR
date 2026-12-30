@@ -118,9 +118,17 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
 
         ("GET", "/api/v1/resellers") => handle_list_resellers(store, &role),
         ("POST", "/api/v1/resellers") => handle_create_reseller(store, req, &account_id, &role),
+        ("GET", p) if p.starts_with("/api/v1/resellers/") => {
+            let id = p.trim_start_matches("/api/v1/resellers/");
+            handle_get_reseller(store, id, &role)
+        }
         ("PATCH", p) if p.starts_with("/api/v1/resellers/") => {
             let id = p.trim_start_matches("/api/v1/resellers/");
             handle_patch_reseller(store, req, id, &account_id, &role)
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/resellers/") => {
+            let id = p.trim_start_matches("/api/v1/resellers/");
+            handle_delete_reseller(store, req, id, &account_id, &role)
         }
         ("POST", p) if p.starts_with("/api/v1/resellers/") && p.ends_with("/rotate-code") => {
             let id = p
@@ -131,9 +139,17 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
 
         ("GET", "/api/v1/admins") => handle_list_admins(store, &account_id, &role),
         ("POST", "/api/v1/admins") => handle_create_admin(store, req, &account_id, &role),
+        ("GET", p) if p.starts_with("/api/v1/admins/") => {
+            let id = p.trim_start_matches("/api/v1/admins/");
+            handle_get_admin(store, id, &account_id, &role)
+        }
         ("PATCH", p) if p.starts_with("/api/v1/admins/") => {
             let id = p.trim_start_matches("/api/v1/admins/");
             handle_patch_admin(store, req, id, &account_id, &role)
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/admins/") => {
+            let id = p.trim_start_matches("/api/v1/admins/");
+            handle_delete_admin(store, id, &account_id, &role, &req.remote_ip)
         }
         ("POST", p) if p.starts_with("/api/v1/admins/") && p.ends_with("/rotate-code") => {
             let id = p
@@ -144,6 +160,14 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
 
         ("GET", "/api/v1/users") => handle_list_users(store, req, &account_id, &role),
         ("POST", "/api/v1/users") => handle_create_user(store, req, &account_id, &role),
+        ("GET", p) if p.starts_with("/api/v1/users/") => {
+            let id = p.trim_start_matches("/api/v1/users/");
+            handle_get_user(store, id, &account_id, &role)
+        }
+        ("PATCH", p) if p.starts_with("/api/v1/users/") => {
+            let id = p.trim_start_matches("/api/v1/users/");
+            handle_patch_user(store, req, id, &account_id, &role)
+        }
         ("DELETE", p) if p.starts_with("/api/v1/users/") => {
             let id = p.trim_start_matches("/api/v1/users/");
             handle_delete_user(store, id, &account_id, &role, &req.remote_ip)
@@ -1035,6 +1059,75 @@ fn handle_create_reseller(store: &SharedStore, req: &HttpRequest, actor_id: &str
     HttpResponse::json(201, &res)
 }
 
+fn handle_get_reseller(store: &SharedStore, id: &str, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی فقط برای مدیر ارشد مجاز است.");
+    }
+    let s = store.lock().unwrap();
+    let Some(r) = s.array("resellers").iter().find(|r| r.get_str("id") == Some(id)) else {
+        return HttpResponse::error(404, "NOT_FOUND", "ریسلر یافت نشد.");
+    };
+    let mut o = r.clone();
+    let (ua, ul, us) = s.reseller_usage(id);
+    o.set("used_admins", Json::from(ua));
+    o.set("allocated_live", Json::from(ul));
+    o.set("allocated_sessions", Json::from(us));
+    let users_count = s.array("users").iter().filter(|u| u.get_str("reseller_id") == Some(id)).count();
+    o.set("users_count", Json::from(users_count));
+    if let Some(acc) = r.get_str("account_id").and_then(|aid| s.find_account_by_id(aid)) {
+        o.set("phone", Json::from(acc.get_str("phone").unwrap_or("")));
+        o.set("telegram", Json::from(acc.get_str("telegram").unwrap_or("")));
+        o.set("last_login_at", Json::from(acc.get_u64("last_login_at").unwrap_or(0)));
+    }
+    HttpResponse::json(200, &o)
+}
+
+fn handle_delete_reseller(
+    store: &SharedStore,
+    req: &HttpRequest,
+    id: &str,
+    actor_id: &str,
+    role: &str,
+) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی فقط برای مدیر ارشد مجاز است.");
+    }
+    let force = req.query_param("force").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let mut s = store.lock().unwrap();
+    let child_admins = s.array("admins").iter().filter(|a| a.get_str("reseller_id") == Some(id)).count();
+    if child_admins > 0 && !force {
+        return HttpResponse::error(
+            409,
+            "HAS_ADMINS",
+            "این ریسلر دارای مدیر زیرمجموعه است. برای حذف و انتقال مدیران به root از force=1 استفاده کنید.",
+        );
+    }
+    let Some(idx) = s.array("resellers").iter().position(|r| r.get_str("id") == Some(id)) else {
+        return HttpResponse::error(404, "NOT_FOUND", "ریسلر یافت نشد.");
+    };
+    let removed = s.array_mut("resellers").remove(idx);
+    if let Some(aid) = removed.get_str("account_id") {
+        if let Some(a) = s.find_account_mut(aid) {
+            a.set("status", Json::from("deleted"));
+        }
+    }
+    for adm in s.array_mut("admins") {
+        if adm.get_str("reseller_id") == Some(id) {
+            adm.set("reseller_id", Json::from("root"));
+        }
+    }
+    for u in s.array_mut("users") {
+        if u.get_str("reseller_id") == Some(id) {
+            u.set("reseller_id", Json::from("root"));
+        }
+    }
+    s.audit(Some(actor_id), role, "reseller.deleted", id, &client_ip(req), Json::obj());
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("deleted_id", Json::from(id));
+    HttpResponse::json(200, &out)
+}
+
 fn handle_patch_reseller(store: &SharedStore, req: &HttpRequest, id: &str, actor_id: &str, role: &str) -> HttpResponse {
     if role != "root_admin" {
         return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی فقط برای مدیر ارشد مجاز است.");
@@ -1310,6 +1403,98 @@ fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, r
     HttpResponse::json(201, &adm)
 }
 
+fn handle_get_admin(store: &SharedStore, id: &str, actor_id: &str, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let s = store.lock().unwrap();
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(actor_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let Some(a) = s.array("admins").iter().find(|a| a.get_str("id") == Some(id)) else {
+        return HttpResponse::error(404, "NOT_FOUND", "مدیر یافت نشد.");
+    };
+    if role == "reseller" && my_reseller_id.as_deref() != a.get_str("reseller_id") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "این مدیر زیرمجموعه شما نیست.");
+    }
+    let mut o = a.clone();
+    let rid = a.get_str("reseller_id").unwrap_or("");
+    let rname = if rid == "root" {
+        "مدیر ارشد (root)".to_owned()
+    } else {
+        s.array("resellers")
+            .iter()
+            .find(|r| r.get_str("id") == Some(rid))
+            .and_then(|r| r.get_str("display_name"))
+            .unwrap_or(rid)
+            .to_owned()
+    };
+    let live_map = s.live_counts_map();
+    let my_users: Vec<&Json> = s.array("users").iter().filter(|u| u.get_str("admin_id") == Some(id)).collect();
+    let my_live = my_users.iter().filter(|u| live_map.contains_key(u.get_str("id").unwrap_or(""))).count();
+    o.set("reseller_name", Json::from(rname));
+    o.set("users_count", Json::from(my_users.len()));
+    o.set("live_users_count", Json::from(my_live));
+    if let Some(acc) = a.get_str("account_id").and_then(|aid| s.find_account_by_id(aid)) {
+        o.set("phone", Json::from(acc.get_str("phone").unwrap_or("")));
+        o.set("telegram", Json::from(acc.get_str("telegram").unwrap_or("")));
+        o.set("last_login_at", Json::from(acc.get_u64("last_login_at").unwrap_or(0)));
+    }
+    HttpResponse::json(200, &o)
+}
+
+fn handle_delete_admin(
+    store: &SharedStore,
+    id: &str,
+    actor_id: &str,
+    role: &str,
+    ip: &str,
+) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let mut s = store.lock().unwrap();
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(actor_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let Some(idx) = s.array("admins").iter().position(|a| a.get_str("id") == Some(id)) else {
+        return HttpResponse::error(404, "NOT_FOUND", "مدیر یافت نشد.");
+    };
+    if role == "reseller" && my_reseller_id.as_deref() != s.array("admins")[idx].get_str("reseller_id") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "این مدیر زیرمجموعه شما نیست.");
+    }
+    let removed = s.array_mut("admins").remove(idx);
+    if let Some(aid) = removed.get_str("account_id") {
+        if let Some(a) = s.find_account_mut(aid) {
+            a.set("status", Json::from("deleted"));
+        }
+    }
+    for u in s.array_mut("users") {
+        if u.get_str("admin_id") == Some(id) {
+            u.set("admin_id", Json::from("root"));
+            u.set("reseller_id", Json::from("root"));
+        }
+    }
+    let now = now_unix_secs();
+    for sess in s.array_mut("remote_sessions") {
+        if sess.get_str("admin_id") == Some(id) && sess.get_str("result") == Some("active") {
+            sess.set("result", Json::from("policy_terminated"));
+            sess.set("ended_at", Json::from(now));
+        }
+    }
+    s.audit(Some(actor_id), role, "admin.deleted", id, ip, Json::obj());
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("deleted_id", Json::from(id));
+    HttpResponse::json(200, &out)
+}
+
 fn handle_patch_admin(store: &SharedStore, req: &HttpRequest, id: &str, actor_id: &str, role: &str) -> HttpResponse {
     if !matches!(role, "root_admin" | "reseller") {
         return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
@@ -1319,10 +1504,52 @@ fn handle_patch_admin(store: &SharedStore, req: &HttpRequest, id: &str, actor_id
         Err(r) => return r,
     };
     let mut s = store.lock().unwrap();
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(actor_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let existing_opt = s.array("admins").iter().find(|a| a.get_str("id") == Some(id)).cloned();
+    let Some(existing) = existing_opt else {
+        return HttpResponse::error(404, "NOT_FOUND", "مدیر یافت نشد.");
+    };
+    if role == "reseller" && my_reseller_id.as_deref() != existing.get_str("reseller_id") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "این مدیر زیرمجموعه شما نیست.");
+    }
+    if let Some(name) = body.get_str("display_name") {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return HttpResponse::error(400, "VALIDATION_ERROR", "نام مدیر نمی‌تواند خالی باشد.");
+        }
+        if trimmed.eq_ignore_ascii_case("root") {
+            return HttpResponse::error(400, "RESERVED_NAME", "نام root برای مدیر ارشد رزرو شده است.");
+        }
+        if s.has_display_name("admins", trimmed, Some(id)) {
+            return HttpResponse::error(409, "NAME_EXISTS", "مدیر دیگری با این نام قبلاً ثبت شده است.");
+        }
+    }
+    let new_pass_hash = if let Some(pw) = body.get_str("password").filter(|p| !p.is_empty()) {
+        if pw.len() < 10 {
+            return HttpResponse::error(400, "WEAK_PASSWORD", "رمز عبور باید حداقل ۱۰ کاراکتر باشد.");
+        }
+        match hash_secret(pw) {
+            Ok(h) => Some(h),
+            Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+        }
+    } else {
+        None
+    };
+
     let mut updated = None;
     let mut deactivated = false;
+    let mut acc_id = String::new();
     for a in s.array_mut("admins") {
         if a.get_str("id") == Some(id) {
+            acc_id = a.get_str("account_id").unwrap_or("").to_owned();
+            if let Some(name) = body.get_str("display_name") {
+                a.set("display_name", Json::from(name.trim()));
+            }
             if let Some(v) = body.get_bool("is_active") {
                 a.set("is_active", Json::from(v));
                 if !v {
@@ -1343,6 +1570,22 @@ fn handle_patch_admin(store: &SharedStore, req: &HttpRequest, id: &str, actor_id
             }
             updated = Some(a.clone());
             break;
+        }
+    }
+    if !acc_id.is_empty() {
+        if let Some(acc) = s.find_account_mut(&acc_id) {
+            if let Some(name) = body.get_str("display_name") {
+                acc.set("full_name", Json::from(name.trim()));
+            }
+            if let Some(ph) = body.get_str("phone") {
+                acc.set("phone", Json::from(ph.trim()));
+            }
+            if let Some(tg) = body.get_str("telegram") {
+                acc.set("telegram", Json::from(tg.trim()));
+            }
+            if let Some(h) = new_pass_hash {
+                acc.set("password_hash", Json::from(h));
+            }
         }
     }
     if deactivated {
@@ -1629,14 +1872,209 @@ fn handle_create_user(store: &SharedStore, req: &HttpRequest, actor_id: &str, ro
     HttpResponse::json(201, &user)
 }
 
+fn handle_get_user(store: &SharedStore, id: &str, actor_id: &str, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller" | "admin") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let s = store.lock().unwrap();
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(actor_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let my_admin_id = s
+        .array("admins")
+        .iter()
+        .find(|a| a.get_str("account_id") == Some(actor_id))
+        .and_then(|a| a.get_str("id"))
+        .map(|x| x.to_owned());
+    let Some(u) = s.array("users").iter().find(|u| u.get_str("id") == Some(id)) else {
+        return HttpResponse::error(404, "NOT_FOUND", "کاربر یافت نشد.");
+    };
+    let allowed = match role {
+        "root_admin" => true,
+        "reseller" => my_reseller_id.as_deref() == u.get_str("reseller_id"),
+        "admin" => my_admin_id.as_deref() == u.get_str("admin_id"),
+        _ => false,
+    };
+    if !allowed {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "این کاربر زیرمجموعه شما نیست.");
+    }
+    let mut o = u.clone();
+    let live_map = s.live_counts_map();
+    o.set("presence", Json::from(if live_map.contains_key(id) { "live" } else { "offline" }));
+    if let Some(acc) = u.get_str("account_id").filter(|x| !x.is_empty()).and_then(|aid| s.find_account_by_id(aid)) {
+        o.set("full_name", Json::from(acc.get_str("full_name").unwrap_or("")));
+        o.set("email", Json::from(acc.get_str("email").unwrap_or("")));
+        o.set("phone", Json::from(acc.get_str("phone").unwrap_or("")));
+        o.set("telegram", Json::from(acc.get_str("telegram").unwrap_or("")));
+        o.set("last_login_at", Json::from(acc.get_u64("last_login_at").unwrap_or(0)));
+    } else if u.get_bool("is_guest").unwrap_or(false) {
+        o.set("full_name", Json::from(u.get_str("hostname").unwrap_or("دستگاه مهمان")));
+        o.set("email", Json::from(""));
+    }
+    let aid = u.get_str("admin_id").unwrap_or("root");
+    let aname = if aid == "root" {
+        "مدیر ارشد (root)".to_owned()
+    } else {
+        s.array("admins").iter().find(|a| a.get_str("id") == Some(aid)).and_then(|a| a.get_str("display_name")).unwrap_or(aid).to_owned()
+    };
+    let rid = u.get_str("reseller_id").unwrap_or("root");
+    let rname = if rid == "root" {
+        "مدیر ارشد (root)".to_owned()
+    } else {
+        s.array("resellers").iter().find(|r| r.get_str("id") == Some(rid)).and_then(|r| r.get_str("display_name")).unwrap_or(rid).to_owned()
+    };
+    let dev_count = s.array("devices").iter().filter(|d| d.get_str("user_id") == Some(id)).count();
+    let last_ip = s.array("devices").iter().find(|d| d.get_str("user_id") == Some(id)).and_then(|d| d.get_str("last_ip")).unwrap_or("");
+    o.set("admin_name", Json::from(aname));
+    o.set("reseller_name", Json::from(rname));
+    o.set("devices_count", Json::from(dev_count));
+    o.set("last_ip", Json::from(last_ip));
+    HttpResponse::json(200, &o)
+}
+
+fn handle_patch_user(store: &SharedStore, req: &HttpRequest, id: &str, actor_id: &str, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller" | "admin") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let mut s = store.lock().unwrap();
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(actor_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let my_admin_id = s
+        .array("admins")
+        .iter()
+        .find(|a| a.get_str("account_id") == Some(actor_id))
+        .and_then(|a| a.get_str("id"))
+        .map(|x| x.to_owned());
+    let Some(existing) = s.array("users").iter().find(|u| u.get_str("id") == Some(id)).cloned() else {
+        return HttpResponse::error(404, "NOT_FOUND", "کاربر یافت نشد.");
+    };
+    let allowed = match role {
+        "root_admin" => true,
+        "reseller" => my_reseller_id.as_deref() == existing.get_str("reseller_id"),
+        "admin" => my_admin_id.as_deref() == existing.get_str("admin_id"),
+        _ => false,
+    };
+    if !allowed {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "این کاربر زیرمجموعه شما نیست.");
+    }
+
+    let new_owner = if matches!(role, "root_admin" | "reseller") {
+        if let Some(raw_adm) = body
+            .get_str("admin_id")
+            .or_else(|| body.get_str("admin_name"))
+            .filter(|x| !x.trim().is_empty())
+        {
+            match s.resolve_admin_ref(raw_adm) {
+                Ok(None) if role == "root_admin" => Some(("root".to_owned(), "root".to_owned())),
+                Ok(None) => return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد می‌تواند به root منتقل کند."),
+                Ok(Some(adm)) => {
+                    let rid = adm.get_str("reseller_id").unwrap_or("").to_owned();
+                    if role == "reseller" && my_reseller_id.as_deref() != Some(rid.as_str()) {
+                        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "این مدیر زیرمجموعه شما نیست.");
+                    }
+                    Some((adm.get_str("id").unwrap_or("").to_owned(), rid))
+                }
+                Err(_) => return HttpResponse::error(404, "ADMIN_NOT_FOUND", "مدیر مشخص‌شده یافت نشد."),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let new_pass_hash = if let Some(pw) = body.get_str("password").filter(|p| !p.is_empty()) {
+        if pw.len() < 10 {
+            return HttpResponse::error(400, "WEAK_PASSWORD", "رمز عبور باید حداقل ۱۰ کاراکتر باشد.");
+        }
+        match hash_secret(pw) {
+            Ok(h) => Some(h),
+            Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+        }
+    } else {
+        None
+    };
+
+    let acc_id = existing.get_str("account_id").unwrap_or("").to_owned();
+    for u in s.array_mut("users") {
+        if u.get_str("id") == Some(id) {
+            if let Some(v) = body.get_bool("is_active") {
+                u.set("is_active", Json::from(v));
+            }
+            if let Some(name) = body.get_str("full_name").filter(|x| !x.trim().is_empty()) {
+                if u.get_bool("is_guest").unwrap_or(false) {
+                    u.set("hostname", Json::from(name.trim()));
+                }
+            }
+            if let Some((aid, rid)) = &new_owner {
+                u.set("admin_id", Json::from(aid.as_str()));
+                u.set("reseller_id", Json::from(rid.as_str()));
+            }
+            break;
+        }
+    }
+    if !acc_id.is_empty() {
+        if let Some(acc) = s.find_account_mut(&acc_id) {
+            if let Some(name) = body.get_str("full_name").filter(|x| !x.trim().is_empty()) {
+                acc.set("full_name", Json::from(name.trim()));
+            }
+            if let Some(ph) = body.get_str("phone") {
+                acc.set("phone", Json::from(ph.trim()));
+            }
+            if let Some(tg) = body.get_str("telegram") {
+                acc.set("telegram", Json::from(tg.trim()));
+            }
+            if let Some(h) = new_pass_hash {
+                acc.set("password_hash", Json::from(h));
+            }
+        }
+    }
+    s.audit(Some(actor_id), role, "user.updated", id, &client_ip(req), Json::obj());
+    let _ = s.save();
+    drop(s);
+    handle_get_user(store, id, actor_id, role)
+}
+
 fn handle_delete_user(store: &SharedStore, id: &str, actor_id: &str, role: &str, ip: &str) -> HttpResponse {
     if !matches!(role, "root_admin" | "reseller" | "admin") {
         return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
     }
     let mut s = store.lock().unwrap();
+    let my_reseller_id = s
+        .array("resellers")
+        .iter()
+        .find(|r| r.get_str("account_id") == Some(actor_id))
+        .and_then(|r| r.get_str("id"))
+        .map(|x| x.to_owned());
+    let my_admin_id = s
+        .array("admins")
+        .iter()
+        .find(|a| a.get_str("account_id") == Some(actor_id))
+        .and_then(|a| a.get_str("id"))
+        .map(|x| x.to_owned());
     let mut retired = None;
     let idx = s.array("users").iter().position(|u| u.get_str("id") == Some(id));
     if let Some(i) = idx {
+        let allowed = match role {
+            "root_admin" => true,
+            "reseller" => my_reseller_id.as_deref() == s.array("users")[i].get_str("reseller_id"),
+            "admin" => my_admin_id.as_deref() == s.array("users")[i].get_str("admin_id"),
+            _ => false,
+        };
+        if !allowed {
+            return HttpResponse::error(403, "FORBIDDEN_SCOPE", "این کاربر زیرمجموعه شما نیست.");
+        }
         let removed = s.array_mut("users").remove(i);
         if let Some(pid) = removed.get_str("public_id") {
             let mut ret = Json::obj();
@@ -1646,7 +2084,7 @@ fn handle_delete_user(store: &SharedStore, id: &str, actor_id: &str, role: &str,
             s.push("retired_public_ids", ret);
             retired = Some(pid.to_owned());
         }
-        if let Some(aid) = removed.get_str("account_id") {
+        if let Some(aid) = removed.get_str("account_id").filter(|x| !x.is_empty()) {
             if let Some(a) = s.find_account_mut(aid) {
                 a.set("status", Json::from("deleted"));
             }
@@ -2059,12 +2497,20 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
     s.audit(None, "guest", "session.guest_requested", target_pid, &req.remote_ip, Json::obj());
     let _ = s.save();
 
+    let target_ip = s
+        .array("devices")
+        .iter()
+        .find(|d| d.get_str("user_id") == target_user.get_str("id"))
+        .and_then(|d| d.get_str("last_ip"))
+        .unwrap_or("")
+        .to_owned();
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
     let (supporter_token, supportee_token) = register_live_session(
         &hub,
         &session_id_hex,
         target_pid,
+        &target_ip,
         &format!("مهمان ({supporter_id})"),
         &quality,
         &protocol,
@@ -2137,12 +2583,20 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
     s.audit(Some(actor_id), role, "session.requested", target_pid, &req.remote_ip, Json::obj());
     let _ = s.save();
 
+    let target_ip = s
+        .array("devices")
+        .iter()
+        .find(|d| d.get_str("user_id") == target_user.get_str("id"))
+        .and_then(|d| d.get_str("last_ip"))
+        .unwrap_or("")
+        .to_owned();
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
     let (supporter_token, _supportee_token) = register_live_session(
         &hub,
         &session_id_hex,
         target_pid,
+        &target_ip,
         &from_label,
         &quality,
         &protocol,
@@ -2170,6 +2624,7 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
 fn normalize_protocol(raw: &str) -> String {
     match raw.trim() {
         "vnc_frame" => "vnc_frame".to_owned(),
+        "rdp" => "rdp".to_owned(),
         _ => "video_stream".to_owned(),
     }
 }
@@ -2178,6 +2633,7 @@ fn register_live_session(
     hub: &std::sync::Arc<std::sync::Mutex<crate::store::SessionHub>>,
     session_id: &str,
     target_public_id: &str,
+    target_ip: &str,
     from_label: &str,
     quality: &str,
     protocol: &str,
@@ -2192,6 +2648,7 @@ fn register_live_session(
         crate::store::LiveSession {
             session_id: session_id.to_owned(),
             target_public_id: target_public_id.to_owned(),
+            target_ip: target_ip.to_owned(),
             from_label: from_label.to_owned(),
             quality: quality.to_owned(),
             protocol: normalize_protocol(protocol),
@@ -2261,6 +2718,10 @@ fn handle_session_status(store: &SharedStore, req: &HttpRequest) -> HttpResponse
     let mut out = Json::obj();
     out.set("session_id", Json::from(sid));
     out.set("state", Json::from(sess.state.clone()));
+    out.set("protocol", Json::from(sess.protocol.clone()));
+    if is_sup {
+        out.set("target_ip", Json::from(sess.target_ip.clone()));
+    }
     out.set("frame_seq", Json::from(sess.frame_seq));
     out.set("frame_width", Json::from(sess.frame_width));
     out.set("frame_height", Json::from(sess.frame_height));
@@ -2370,8 +2831,8 @@ fn handle_session_protocol(store: &SharedStore, req: &HttpRequest) -> HttpRespon
     let sid = body.get_str("session_id").unwrap_or("").trim();
     let token = body.get_str("token").unwrap_or("").trim();
     let protocol = body.get_str("protocol").unwrap_or("").trim();
-    if !matches!(protocol, "vnc_frame" | "video_stream") {
-        return HttpResponse::error(400, "INVALID_PROTOCOL", "پروتکل نامعتبر است (video_stream یا vnc_frame).");
+    if !matches!(protocol, "vnc_frame" | "video_stream" | "rdp") {
+        return HttpResponse::error(400, "INVALID_PROTOCOL", "پروتکل نامعتبر است (video_stream، vnc_frame یا rdp).");
     }
     let now = now_unix_secs();
     let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
@@ -4367,6 +4828,124 @@ mod tests {
         // Ban list is now empty
         let after = parse_resp(&handle_list_bans(&store, "root_admin"));
         assert_eq!(after.get("items").and_then(Json::as_array).unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crud_profiles_and_rdp_protocol() {
+        let (store, root_id, dir) = test_store();
+
+        // Seed reseller, admin, user, device directly
+        {
+            let mut s = store.lock().unwrap();
+            let mut r = Json::obj();
+            r.set("id", Json::from("r-1"));
+            r.set("account_id", Json::from("ra-1"));
+            r.set("display_name", Json::from("ResOne"));
+            r.set("email", Json::from("r1@nr.test"));
+            r.set("max_admins", Json::from(5u32));
+            r.set("max_live_users", Json::from(50u32));
+            r.set("max_concurrent_sessions", Json::from(10u32));
+            r.set("is_active", Json::from(true));
+            s.push("resellers", r);
+
+            let mut ra = Json::obj();
+            ra.set("id", Json::from("ra-1"));
+            ra.set("role", Json::from("reseller"));
+            ra.set("full_name", Json::from("ResOne"));
+            ra.set("email", Json::from("r1@nr.test"));
+            ra.set("status", Json::from("active"));
+            s.push("accounts", ra);
+
+            let mut a = Json::obj();
+            a.set("id", Json::from("a-1"));
+            a.set("account_id", Json::from("aa-1"));
+            a.set("reseller_id", Json::from("r-1"));
+            a.set("display_name", Json::from("AdmOne"));
+            a.set("email", Json::from("a1@nr.test"));
+            a.set("max_live_users", Json::from(20u32));
+            a.set("max_concurrent_sessions", Json::from(5u32));
+            a.set("allow_file_transfer", Json::from(true));
+            a.set("allow_clipboard", Json::from(true));
+            a.set("is_active", Json::from(true));
+            s.push("admins", a);
+
+            let mut aa = Json::obj();
+            aa.set("id", Json::from("aa-1"));
+            aa.set("role", Json::from("admin"));
+            aa.set("full_name", Json::from("AdmOne"));
+            aa.set("email", Json::from("a1@nr.test"));
+            aa.set("status", Json::from("active"));
+            s.push("accounts", aa);
+
+            let mut u = Json::obj();
+            u.set("id", Json::from("u-1"));
+            u.set("account_id", Json::from("ua-1"));
+            u.set("public_id", Json::from("999888777666"));
+            u.set("admin_id", Json::from("a-1"));
+            u.set("reseller_id", Json::from("r-1"));
+            u.set("is_active", Json::from(true));
+            s.push("users", u);
+
+            let mut ua = Json::obj();
+            ua.set("id", Json::from("ua-1"));
+            ua.set("role", Json::from("user"));
+            ua.set("full_name", Json::from("UserOne"));
+            ua.set("email", Json::from("u1@nr.test"));
+            ua.set("status", Json::from("active"));
+            s.push("accounts", ua);
+
+            let mut dev = Json::obj();
+            dev.set("id", Json::from("d-1"));
+            dev.set("user_id", Json::from("u-1"));
+            dev.set("last_ip", Json::from("172.18.102.55"));
+            s.push("devices", dev);
+        }
+
+        // Profiles return enriched fields
+        let rp = parse_resp(&handle_get_reseller(&store, "r-1", "root_admin"));
+        assert_eq!(rp.get_u32("users_count"), Some(1));
+        let ap = parse_resp(&handle_get_admin(&store, "a-1", "ra-1", "reseller"));
+        assert_eq!(ap.get_str("reseller_name"), Some("ResOne"));
+        let up = parse_resp(&handle_get_user(&store, "u-1", "aa-1", "admin"));
+        assert_eq!(up.get_str("full_name"), Some("UserOne"));
+        assert_eq!(up.get_str("last_ip"), Some("172.18.102.55"));
+
+        // Edit admin & user
+        let pa = handle_patch_admin(&store, &json_req("PATCH", "/api/v1/admins/a-1", r#"{"display_name":"AdmRenamed","allow_file_transfer":false}"#), "a-1", "ra-1", "reseller");
+        assert_eq!(pa.status, 200);
+        assert_eq!(parse_resp(&pa).get_str("display_name"), Some("AdmRenamed"));
+
+        let pu = handle_patch_user(&store, &json_req("PATCH", "/api/v1/users/u-1", r#"{"full_name":"UserRenamed","phone":"09120000000"}"#), "u-1", "aa-1", "admin");
+        assert_eq!(pu.status, 200);
+        assert_eq!(parse_resp(&pu).get_str("full_name"), Some("UserRenamed"));
+
+        // RDP protocol works on session request + status returns target_ip
+        let sresp = parse_resp(&handle_request_remote_session(
+            &store,
+            &json_req("POST", "/api/v1/sessions/request", r#"{"target_public_id":"999888777666","protocol":"rdp"}"#),
+            &root_id,
+            "root_admin",
+        ));
+        assert_eq!(sresp.get_str("protocol"), Some("rdp"));
+        let sid = sresp.get_str("session_id").unwrap();
+        let tok = sresp.get_str("supporter_token").unwrap();
+        let mut st_req = json_req("GET", "/api/v1/sessions/status", "");
+        st_req.query.insert("session_id".to_owned(), sid.to_owned());
+        st_req.query.insert("token".to_owned(), tok.to_owned());
+        let st = parse_resp(&handle_session_status(&store, &st_req));
+        assert_eq!(st.get_str("protocol"), Some("rdp"));
+        assert_eq!(st.get_str("target_ip"), Some("172.18.102.55"));
+
+        // Delete reseller with force=1 detaches child admin to root; delete admin detaches user to root; delete user retires id
+        let mut dr = json_req("DELETE", "/api/v1/resellers/r-1", "");
+        dr.query.insert("force".to_owned(), "1".to_owned());
+        assert_eq!(handle_delete_reseller(&store, &dr, "r-1", &root_id, "root_admin").status, 200);
+        assert_eq!(parse_resp(&handle_get_admin(&store, "a-1", &root_id, "root_admin")).get_str("reseller_id"), Some("root"));
+        assert_eq!(handle_delete_admin(&store, "a-1", &root_id, "root_admin", "127.0.0.1").status, 200);
+        assert_eq!(parse_resp(&handle_get_user(&store, "u-1", &root_id, "root_admin")).get_str("admin_id"), Some("root"));
+        assert_eq!(handle_delete_user(&store, "u-1", &root_id, "root_admin", "127.0.0.1").status, 200);
 
         let _ = fs::remove_dir_all(&dir);
     }
