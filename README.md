@@ -20,6 +20,37 @@ sudo bash scripts/install-server.sh --local-only
 4. سرویس‌های `systemd` (`nr-server.service` و `nr-relay.service`) و Reverse Proxy Nginx (به‌همراه Certbot SSL در صورت تعیین دامنه) را راه‌اندازی می‌کند.
 5. پس از نصب، پنل مدیریت فارسی/RTL روی `https://<domain>/panel` در دسترس است.
 
+## حذف نصب (Uninstall) و نصب مجدد
+
+```bash
+# حذف سرویس‌ها، باینری‌ها و تنظیمات Nginx (با حفظ داده‌ها و رمزها)
+sudo bash scripts/uninstall-server.sh
+
+# حذف کامل (شامل داده‌ها، تنظیمات، دیتابیس PostgreSQL و کاربر سیستم nr)
+sudo bash scripts/uninstall-server.sh --purge
+
+# همراه با حذف گواهی SSL
+sudo bash scripts/uninstall-server.sh --purge --remove-ssl --domain rd.example.com
+```
+
+## دریافت و تمدید خودکار SSL (Let's Encrypt)
+
+اگر در زمان نصب پورت‌های `80` و `443` بسته بوده یا DNS هنوز تنظیم نشده بوده، پس از باز کردن پورت‌ها:
+
+```bash
+# دریافت SSL، تنظیم Nginx و فعال‌سازی تمدید خودکار (certbot.timer + reload hook)
+sudo bash scripts/setup-ssl.sh --domain rd.example.com --email admin@example.com
+
+# بررسی وضعیت گواهی و تایمر تمدید خودکار
+sudo bash scripts/setup-ssl.sh --status
+
+# تمدید دستی و Reload خودکار Nginx
+sudo bash scripts/setup-ssl.sh --renew
+
+# تست آزمایشی تمدید خودکار (Dry-run)
+sudo bash scripts/setup-ssl.sh --dry-run
+```
+
 ## به‌روزرسانی سرور (با Rollback خودکار)
 
 ```bash

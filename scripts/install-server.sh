@@ -55,6 +55,8 @@ mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/backup" "$DATA_DIR/releases" "$CONFIG_
 cp "$REPO_ROOT/target/release/nr-server" "$INSTALL_DIR/bin/nr-server"
 cp "$REPO_ROOT/target/release/nr-relay" "$INSTALL_DIR/bin/nr-relay"
 cp "$REPO_ROOT/scripts/update-server.sh" "$INSTALL_DIR/bin/update-server.sh"
+cp "$REPO_ROOT/scripts/setup-ssl.sh" "$INSTALL_DIR/bin/setup-ssl.sh"
+cp "$REPO_ROOT/scripts/uninstall-server.sh" "$INSTALL_DIR/bin/uninstall-server.sh"
 chmod +x "$INSTALL_DIR/bin/"*
 chown -R nr:nr "$DATA_DIR"
 
@@ -132,43 +134,19 @@ EOF
 systemctl daemon-reload
 systemctl enable --now nr-server nr-relay
 
-echo "[7/7] Configuring reverse proxy (Nginx) and firewall..."
-if [[ "$LOCAL_ONLY" -eq 0 && -n "$DOMAIN" ]]; then
-  cat > "/etc/nginx/sites-available/nr.conf" <<EOF
-server {
-    listen 80;
-    server_name ${DOMAIN};
-
-    location /ws/v1/signal {
-        proxy_pass http://127.0.0.1:${SERVER_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-    }
-
-    location / {
-        proxy_pass http://127.0.0.1:${SERVER_PORT};
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-    }
-}
-EOF
-  ln -sf /etc/nginx/sites-available/nr.conf /etc/nginx/sites-enabled/nr.conf
-  nginx -t && systemctl reload nginx
-  if command -v certbot >/dev/null 2>&1 || apt-get install -y certbot python3-certbot-nginx; then
-    certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "${EMAIL:-admin@$DOMAIN}" || true
-  fi
-fi
-
+echo "[7/7] Configuring firewall and reverse proxy (Nginx + SSL)..."
 ufw allow OpenSSH || true
 ufw allow "${RELAY_PORT}/tcp" || true
 if [[ "$LOCAL_ONLY" -eq 0 ]]; then
   ufw allow 80/tcp || true
   ufw allow 443/tcp || true
+fi
+
+if [[ "$LOCAL_ONLY" -eq 0 && -n "$DOMAIN" ]]; then
+  bash "$INSTALL_DIR/bin/setup-ssl.sh" --domain "$DOMAIN" --email "${EMAIL:-admin@$DOMAIN}" --server-port "$SERVER_PORT" --relay-port "$RELAY_PORT" || {
+    echo "[WARN] SSL setup did not complete yet. Once ports 80/443 and DNS are open, run:"
+    echo "       sudo bash $INSTALL_DIR/bin/setup-ssl.sh --domain ${DOMAIN} --email ${EMAIL:-admin@$DOMAIN}"
+  }
 fi
 
 sleep 2
