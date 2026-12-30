@@ -27,7 +27,7 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
   .badge { padding:2px 8px; border-radius:999px; font-size:12px; background:#1e2d47; }
   .badge.ok { background:#14532d; color:#86efac; }
   .badge.err { background:#7f1d1d; color:#fca5a5; }
-  .hidden { display:none; }
+  .hidden { display:none !important; }
   #toast { position:fixed; bottom:20px; left:20px; background:#162238; border:1px solid var(--accent); padding:10px 16px; border-radius:10px; display:none; }
   code { direction:ltr; display:inline-block; background:#0b1220; padding:2px 6px; border-radius:6px; }
 </style>
