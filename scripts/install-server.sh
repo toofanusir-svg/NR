@@ -9,6 +9,7 @@ set -euo pipefail
 
 DOMAIN=""
 EMAIL=""
+ROOT_PASS_ARG=""
 LOCAL_ONLY=0
 INSTALL_DIR="/opt/nr"
 DATA_DIR="/var/lib/nr"
@@ -20,6 +21,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
     --email) EMAIL="$2"; shift 2 ;;
+    --root-password) ROOT_PASS_ARG="$2"; shift 2 ;;
     --local-only) LOCAL_ONLY=1; shift ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --server-port) SERVER_PORT="$2"; shift 2 ;;
@@ -76,7 +78,7 @@ if [[ ! -f "$CONFIG_DIR/nr.env" ]]; then
     done
   fi
   TICKET_SECRET="$(openssl rand -hex 32)"
-  ROOT_PASS="$(openssl rand -base64 18 | tr -d '/+=')"
+  ROOT_PASS="${ROOT_PASS_ARG:-$(openssl rand -base64 18 | tr -d '/+=')}"
   cat > "$CONFIG_DIR/nr.env" <<EOF
 NR_SERVER_BIND=127.0.0.1:${SERVER_PORT}
 NR_DATA_DIR=${DATA_DIR}
@@ -181,4 +183,16 @@ else
   echo "          sudo journalctl -u nr-server -n 30 --no-pager"
   exit 1
 fi
+ROOT_EMAIL_SHOW="$(grep -E '^NR_ROOT_EMAIL=' "$CONFIG_DIR/nr.env" | head -n1 | cut -d= -f2- || true)"
+ROOT_PASS_SHOW="$(grep -E '^NR_ROOT_PASSWORD=' "$CONFIG_DIR/nr.env" | head -n1 | cut -d= -f2- || true)"
+PANEL_URL="http://127.0.0.1:${SERVER_PORT}/panel"
+if [[ "$LOCAL_ONLY" -eq 0 && -n "$DOMAIN" ]]; then
+  PANEL_URL="https://${DOMAIN}/panel"
+fi
+echo "============================================================"
+echo " Panel URL:           ${PANEL_URL}"
+echo " Root Admin Email:    ${ROOT_EMAIL_SHOW}"
+echo " Root Admin Password: ${ROOT_PASS_SHOW}"
+echo " Config file:         ${CONFIG_DIR}/nr.env"
+echo "============================================================"
 echo "     Update later anytime with: sudo ${INSTALL_DIR}/bin/update-server.sh <release.tar.gz> <expected_sha256>"
