@@ -82,13 +82,14 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
         <button onclick="createReseller()">ایجاد ریسلر</button>
       </div>
       <div id="rCodeOut" style="margin-top:8px;color:var(--ok)"></div>
-      <table><thead><tr><th>نام</th><th>ایمیل</th><th>مدیران</th><th>زنده</th><th>نشست</th><th>وضعیت</th></tr></thead><tbody id="resellersBody"></tbody></table>
+      <table><thead><tr><th>نام</th><th>شناسه</th><th>ایمیل</th><th>مدیران</th><th>زنده</th><th>نشست</th><th>وضعیت</th></tr></thead><tbody id="resellersBody"></tbody></table>
     </div>
 
     <div id="tab-admins" class="card hidden">
       <h3>مدیریت مدیران</h3>
       <div class="row">
-        <input id="aResId" placeholder="Reseller ID (برای Root)" />
+        <input id="aResId" list="resellerOptions" placeholder="نام یا شناسه ریسلر (یا root برای مدیر ارشد)" style="min-width:260px" />
+        <datalist id="resellerOptions"></datalist>
         <input id="aName" placeholder="نام مدیر" />
         <input id="aEmail" placeholder="ایمیل" />
         <input id="aPass" type="password" placeholder="رمز (حداقل ۱۰ کاراکتر)" />
@@ -97,16 +98,38 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
         <button onclick="createAdmin()">ایجاد مدیر</button>
       </div>
       <div id="aCodeOut" style="margin-top:8px;color:var(--ok)"></div>
-      <table><thead><tr><th>نام</th><th>ایمیل</th><th>زنده</th><th>نشست</th><th>فایل</th><th>وضعیت</th></tr></thead><tbody id="adminsBody"></tbody></table>
+      <table><thead><tr><th>نام</th><th>شناسه</th><th>ریسلر</th><th>ایمیل</th><th>زنده</th><th>نشست</th><th>فایل</th><th>وضعیت</th></tr></thead><tbody id="adminsBody"></tbody></table>
     </div>
 
     <div id="tab-users" class="card hidden">
       <h3>کاربران و شناسه‌های ۱۲ رقمی</h3>
-      <table><thead><tr><th>شناسه ۱۲ رقمی</th><th>وضعیت اتصال</th><th>مدیر</th><th>فعال</th></tr></thead><tbody id="usersBody"></tbody></table>
+      <div class="row">
+        <input id="uAdminId" list="adminOptions" placeholder="نام یا شناسه مدیر (یا root برای مدیر ارشد)" style="min-width:260px" />
+        <datalist id="adminOptions"></datalist>
+        <input id="uName" placeholder="نام کاربر" />
+        <input id="uEmail" placeholder="ایمیل" />
+        <input id="uPass" type="password" placeholder="رمز (حداقل ۱۰ کاراکتر)" />
+        <button onclick="createUser()">ایجاد کاربر</button>
+      </div>
+      <div id="uCodeOut" style="margin-top:8px;color:var(--ok)"></div>
+      <table><thead><tr><th>نام</th><th>ایمیل</th><th>شناسه ۱۲ رقمی</th><th>وضعیت اتصال</th><th>مدیر</th><th>فعال</th></tr></thead><tbody id="usersBody"></tbody></table>
     </div>
 
     <div id="tab-updates" class="card hidden">
       <h3>مرکز انتشار و به‌روزرسانی (سرور و کلاینت)</h3>
+      <div class="stat" style="margin-bottom:14px">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <strong>وضعیت آپدیت سرور</strong>
+            <div id="serverVerLine" style="color:var(--muted);font-size:13px;margin-top:4px">نسخه فعلی: —</div>
+          </div>
+          <div class="row">
+            <button class="sec" onclick="checkServerUpdate()">بررسی آپدیت سرور</button>
+            <button id="btnApplyUpdate" class="hidden" onclick="applyServerUpdate()">نصب آپدیت جدید</button>
+          </div>
+        </div>
+        <div id="serverUpdateBox" style="margin-top:10px;font-size:13px;color:var(--muted)"></div>
+      </div>
       <div class="row">
         <select id="uTarget"><option value="client">کلاینت (User/Admin)</option><option value="server">سرور مرکزی</option></select>
         <input id="uPlat" value="windows-x64" style="width:130px" />
@@ -114,7 +137,6 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
         <input id="uFile" placeholder="نام فایل در پوشه releases" />
         <input id="uSha" placeholder="SHA-256" />
         <button onclick="publishRelease()">ثبت نسخه جدید</button>
-        <button class="sec" onclick="checkServerUpdate()">بررسی آپدیت سرور</button>
       </div>
       <table><thead><tr><th>هدف</th><th>پلتفرم</th><th>نسخه</th><th>مسیر دانلود</th><th>اجباری</th></tr></thead><tbody id="releasesBody"></tbody></table>
     </div>
@@ -128,6 +150,10 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
 <div id="toast"></div>
 <script>
 let TOKEN = localStorage.getItem('nr_token') || '';
+let ME_ROLE = '';
+let LAST_UPDATE_INFO = null;
+let UPDATE_POLL = null;
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const toast = (m) => { const t=document.getElementById('toast'); t.textContent=m; t.style.display='block'; setTimeout(()=>t.style.display='none',3500); };
 async function api(path, opts={}) {
   const headers = {'Content-Type':'application/json', ...(opts.headers||{})};
@@ -162,10 +188,13 @@ function showTab(name, btn) {
 async function boot() {
   try {
     const me = await api('/api/v1/me');
+    ME_ROLE = me.role || '';
     document.getElementById('loginBox').classList.add('hidden');
     document.getElementById('app').classList.remove('hidden');
     document.getElementById('userBar').classList.remove('hidden');
     document.getElementById('whoami').textContent = me.full_name + ' (' + me.role + ')';
+    document.getElementById('aResId').classList.toggle('hidden', ME_ROLE !== 'root_admin');
+    document.getElementById('uAdminId').classList.toggle('hidden', ME_ROLE === 'admin');
     refresh();
   } catch { TOKEN=''; localStorage.removeItem('nr_token'); }
 }
@@ -173,7 +202,7 @@ async function refresh() {
   try {
     const s = await api('/api/v1/stats/overview');
     document.getElementById('statsGrid').innerHTML = `
-      <div class="stat">نسخه سرور<b>${s.server_version}</b></div>
+      <div class="stat">نسخه سرور<b>${esc(s.server_version)}</b><div style="color:var(--muted);font-size:12px">commit: <code>${esc(s.server_commit||'unknown')}</code></div></div>
       <div class="stat">ریسلرها<b>${s.resellers_count}</b></div>
       <div class="stat">مدیران<b>${s.admins_count}</b></div>
       <div class="stat">کل کاربران<b>${s.users_count}</b></div>
@@ -182,15 +211,19 @@ async function refresh() {
       <div class="stat">سرورهای Relay<b>${s.relays_count}</b></div>
       <div class="stat">نسخه‌های منتشرشده<b>${s.releases_count}</b></div>`;
     const r = await api('/api/v1/resellers').catch(()=>({items:[]}));
-    document.getElementById('resellersBody').innerHTML = r.items.map(x=>`<tr><td>${x.display_name}</td><td>${x.email}</td><td>${x.used_admins||0}/${x.max_admins}</td><td>${x.allocated_live||0}/${x.max_live_users}</td><td>${x.allocated_sessions||0}/${x.max_concurrent_sessions}</td><td><span class="badge ${x.is_active?'ok':'err'}">${x.is_active?'فعال':'غیرفعال'}</span></td></tr>`).join('');
+    document.getElementById('resellersBody').innerHTML = r.items.map(x=>`<tr><td>${esc(x.display_name)}</td><td><code title="${esc(x.id)}">${esc((x.id||'').slice(0,8))}</code></td><td>${esc(x.email)}</td><td>${x.used_admins||0}/${x.max_admins}</td><td>${x.allocated_live||0}/${x.max_live_users}</td><td>${x.allocated_sessions||0}/${x.max_concurrent_sessions}</td><td><span class="badge ${x.is_active?'ok':'err'}">${x.is_active?'فعال':'غیرفعال'}</span></td></tr>`).join('');
+    document.getElementById('resellerOptions').innerHTML = (ME_ROLE === 'root_admin' ? '<option value="root">مدیر ارشد (root)</option>' : '') + r.items.map(x=>`<option value="${esc(x.display_name)}">${esc(x.email)}</option>`).join('');
     const a = await api('/api/v1/admins').catch(()=>({items:[]}));
-    document.getElementById('adminsBody').innerHTML = a.items.map(x=>`<tr><td>${x.display_name}</td><td>${x.email}</td><td>${x.max_live_users}</td><td>${x.max_concurrent_sessions}</td><td>${x.allow_file_transfer?'مجاز':'بسته'}</td><td><span class="badge ${x.is_active?'ok':'err'}">${x.is_active?'فعال':'غیرفعال'}</span></td></tr>`).join('');
+    document.getElementById('adminsBody').innerHTML = a.items.map(x=>`<tr><td>${esc(x.display_name)}</td><td><code title="${esc(x.id)}">${esc((x.id||'').slice(0,8))}</code></td><td>${esc(x.reseller_name || (x.reseller_id==='root'?'مدیر ارشد (root)':x.reseller_id))}</td><td>${esc(x.email)}</td><td>${x.max_live_users}</td><td>${x.max_concurrent_sessions}</td><td>${x.allow_file_transfer?'مجاز':'بسته'}</td><td><span class="badge ${x.is_active?'ok':'err'}">${x.is_active?'فعال':'غیرفعال'}</span></td></tr>`).join('');
+    document.getElementById('adminOptions').innerHTML = (ME_ROLE === 'root_admin' ? '<option value="root">مدیر ارشد (root)</option>' : '') + a.items.map(x=>`<option value="${esc(x.display_name)}">${esc(x.email)}</option>`).join('');
     const u = await api('/api/v1/users').catch(()=>({items:[]}));
-    document.getElementById('usersBody').innerHTML = u.items.map(x=>`<tr><td><code>${x.public_id}</code></td><td><span class="badge ${x.presence==='live'?'ok':''}">${x.presence}</span></td><td>${(x.admin_id||'').slice(0,8)}</td><td>${x.is_active?'بله':'خیر'}</td></tr>`).join('');
+    document.getElementById('usersBody').innerHTML = u.items.map(x=>`<tr><td>${esc(x.full_name||'')}</td><td>${esc(x.email||'')}</td><td><code>${esc(x.public_id)}</code></td><td><span class="badge ${x.presence==='live'?'ok':''}">${esc(x.presence)}</span></td><td>${esc(x.admin_name || (x.admin_id==='root'?'مدیر ارشد (root)':(x.admin_id||'').slice(0,8)))}</td><td>${x.is_active?'بله':'خیر'}</td></tr>`).join('');
     const rel = await api('/api/v1/updates/releases').catch(()=>({items:[]}));
     document.getElementById('releasesBody').innerHTML = rel.items.map(x=>`<tr><td>${x.target}</td><td>${x.platform}</td><td><code>${x.version}</code></td><td><code>${x.download_url}</code></td><td>${x.is_mandatory?'بله':'خیر'}</td></tr>`).join('');
     const au = await api('/api/v1/audit-logs').catch(()=>({items:[]}));
     document.getElementById('auditBody').innerHTML = au.items.slice(0,40).map(x=>`<tr><td>${new Date(x.occurred_at*1000).toLocaleString('fa-IR')}</td><td>${x.actor_role}</td><td><code>${x.action}</code></td><td>${x.target}</td><td>${x.ip}</td></tr>`).join('');
+    document.getElementById('serverVerLine').innerHTML = 'نسخه فعلی: <code>' + esc(s.server_version) + '</code> • کامیت: <code>' + esc(s.server_commit||'unknown') + '</code>';
+    if (ME_ROLE === 'root_admin' && !UPDATE_POLL) { loadServerUpdateStatus(); }
   } catch (e) { toast(e.message); }
 }
 async function createReseller() {
@@ -209,8 +242,17 @@ async function createAdmin() {
       reseller_id: aResId.value, display_name: aName.value, email: aEmail.value, password: aPass.value,
       max_live_users: +aMaxL.value, max_concurrent_sessions: +aMaxS.value
     })});
-    aCodeOut.innerHTML = 'کد امنیتی مدیر (فقط همین یک‌بار نمایش داده می‌شود): <code>' + d.security_code_once + '</code>';
+    aCodeOut.innerHTML = 'کد امنیتی مدیر (فقط همین یک‌بار نمایش داده می‌شود): <code>' + esc(d.security_code_once) + '</code>';
     toast('مدیر ایجاد شد'); refresh();
+  } catch (e) { toast(e.message); }
+}
+async function createUser() {
+  try {
+    const d = await api('/api/v1/users', {method:'POST', body:JSON.stringify({
+      admin_id: uAdminId.value, full_name: uName.value, email: uEmail.value, password: uPass.value
+    })});
+    uCodeOut.innerHTML = 'شناسه ۱۲ رقمی: <code>' + esc(d.public_id) + '</code> — کد امنیتی کاربر (فقط همین یک‌بار): <code>' + esc(d.security_code_once) + '</code>';
+    toast('کاربر ایجاد شد'); refresh();
   } catch (e) { toast(e.message); }
 }
 async function publishRelease() {
@@ -221,11 +263,102 @@ async function publishRelease() {
     toast('نسخه جدید ثبت شد'); refresh();
   } catch (e) { toast(e.message); }
 }
+function renderUpdateBox(html, color) {
+  const box = document.getElementById('serverUpdateBox');
+  box.style.color = color || 'var(--muted)';
+  box.innerHTML = html;
+}
+async function loadServerUpdateStatus() {
+  try {
+    const st = await api('/api/v1/updates/server/status');
+    if (st.state === 'queued' || st.state === 'updating') {
+      document.getElementById('btnApplyUpdate').classList.add('hidden');
+      renderUpdateBox('⏳ ' + esc(st.message || 'آپدیت در حال انجام است...'), 'var(--warn)');
+      startUpdatePolling();
+    } else if (st.state === 'succeeded' && st.message) {
+      renderUpdateBox('✅ ' + esc(st.message), 'var(--ok)');
+    } else if (st.state === 'failed' && st.message) {
+      renderUpdateBox('❌ ' + esc(st.message), 'var(--err)');
+    }
+  } catch {}
+}
+function startUpdatePolling() {
+  if (UPDATE_POLL) return;
+  UPDATE_POLL = setInterval(async () => {
+    try {
+      const st = await api('/api/v1/updates/server/status');
+      if (st.state === 'queued' || st.state === 'updating') {
+        renderUpdateBox('⏳ ' + esc(st.message || 'آپدیت در حال انجام است...'), 'var(--warn)');
+      } else {
+        clearInterval(UPDATE_POLL); UPDATE_POLL = null;
+        if (st.state === 'succeeded') {
+          renderUpdateBox('✅ ' + esc(st.message || 'آپدیت انجام شد.'), 'var(--ok)');
+          toast('آپدیت سرور با موفقیت انجام شد');
+          setTimeout(() => location.reload(), 1500);
+        } else {
+          renderUpdateBox('❌ ' + esc(st.message || 'آپدیت ناموفق بود.'), 'var(--err)');
+          toast(st.message || 'آپدیت ناموفق بود');
+        }
+      }
+    } catch {
+      renderUpdateBox('⏳ سرور در حال راه‌اندازی مجدد با نسخه جدید است...', 'var(--warn)');
+    }
+  }, 3000);
+}
 async function checkServerUpdate() {
+  const btnApply = document.getElementById('btnApplyUpdate');
+  btnApply.classList.add('hidden');
+  renderUpdateBox('در حال بررسی نسخه جدید از GitHub...', 'var(--muted)');
   try {
     const d = await api('/api/v1/updates/server/check', {method:'POST'});
-    toast(d.update_available ? ('آپدیت جدید سرور موجود است: ' + d.latest.version) : 'سرور روی آخرین نسخه است.');
-  } catch (e) { toast(e.message); }
+    LAST_UPDATE_INFO = d;
+    document.getElementById('serverVerLine').innerHTML = 'نسخه فعلی: <code>' + esc(d.current_version) + '</code> • کامیت: <code>' + esc(d.current_commit||'unknown') + '</code> • مخزن: <code>' + esc(d.repo) + '@' + esc(d.branch) + '</code>';
+    if (!d.remote_checked && d.check_error) {
+      renderUpdateBox('⚠️ بررسی آنلاین ناموفق بود: ' + esc(d.check_error), 'var(--err)');
+      toast('بررسی آپدیت ناموفق بود');
+      return;
+    }
+    if (d.update_available) {
+      const l = d.latest || {};
+      const label = d.source === 'github_release'
+        ? ('نسخه جدید منتشر شده: <code>' + esc(l.version || l.tag) + '</code>')
+        : d.source === 'github_commit'
+          ? ('کامیت جدید موجود است: <code>' + esc(l.commit) + '</code>' + (l.message ? ' — ' + esc(l.message) : ''))
+          : ('نسخه جدید ثبت‌شده: <code>' + esc(l.version) + '</code>');
+      let html = '🚀 ' + label;
+      if (d.updater_enabled) {
+        btnApply.classList.remove('hidden');
+        html += '<div style="margin-top:6px;color:var(--muted)">برای دریافت، بیلد و راه‌اندازی مجدد خودکار روی دکمه «نصب آپدیت جدید» بزنید.</div>';
+      } else {
+        html += '<div style="margin-top:6px;color:var(--warn)">آپدیت یک‌کلیکه هنوز روی سرور فعال نیست. یک‌بار روی سرور اجرا کنید: <code>' + esc(d.update_command) + '</code> (پس از آن دکمه نصب خودکار فعال می‌شود).</div>';
+      }
+      renderUpdateBox(html, 'var(--ok)');
+      toast('آپدیت جدید سرور پیدا شد');
+    } else {
+      renderUpdateBox('✅ سرور روی آخرین نسخه و کامیت موجود است.', 'var(--ok)');
+      toast('سرور روی آخرین نسخه است.');
+    }
+  } catch (e) {
+    renderUpdateBox('❌ ' + esc(e.message), 'var(--err)');
+    toast(e.message);
+  }
+}
+async function applyServerUpdate() {
+  const btnApply = document.getElementById('btnApplyUpdate');
+  const l = (LAST_UPDATE_INFO && LAST_UPDATE_INFO.latest) || {};
+  btnApply.classList.add('hidden');
+  renderUpdateBox('⏳ در حال ارسال درخواست آپدیت...', 'var(--warn)');
+  try {
+    const d = await api('/api/v1/updates/server/apply', {method:'POST', body:JSON.stringify({
+      commit: l.full_commit || l.commit || '', version: l.version || ''
+    })});
+    renderUpdateBox('⏳ ' + esc(d.message || 'درخواست آپدیت ثبت شد...'), 'var(--warn)');
+    toast('آپدیت سرور شروع شد');
+    startUpdatePolling();
+  } catch (e) {
+    renderUpdateBox('❌ ' + esc(e.message), 'var(--err)');
+    toast(e.message);
+  }
 }
 if (TOKEN) boot();
 </script>

@@ -89,6 +89,9 @@ NR_RELAY_BIND=0.0.0.0:${RELAY_PORT}
 NR_RELAY_CODE=primary-relay-01
 NR_RELAY_REGION=default
 NR_SERVER_URL=http://127.0.0.1:${SERVER_PORT}
+NR_REPO_DIR=${REPO_ROOT}
+NR_UPDATE_REPO=toofanusir-svg/NR
+NR_UPDATE_BRANCH=main
 EOF
   chmod 600 "$CONFIG_DIR/nr.env"
   chown nr:nr "$CONFIG_DIR/nr.env"
@@ -154,6 +157,7 @@ EOF
 
 systemctl daemon-reload
 systemctl enable --now nr-server nr-relay
+bash "$INSTALL_DIR/bin/update-server.sh" --install-updater || true
 
 echo "[7/7] Configuring firewall and reverse proxy (Nginx + SSL)..."
 ufw allow OpenSSH || true

@@ -33,10 +33,12 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
 
     // Public health endpoint (used by installers & server auto-update rollback probe)
     if method == "GET" && path == "/api/v1/health" {
+        let s = store.lock().unwrap();
         let mut out = Json::obj();
         out.set("status", Json::from("ok"));
         out.set("service", Json::from("nr-server"));
         out.set("version", Json::from(env!("CARGO_PKG_VERSION")));
+        out.set("commit", Json::from(current_build_commit(&s)));
         out.set("protocol_version", Json::from(nr_proto::PROTOCOL_VERSION as u32));
         out.set("time", Json::from(now_unix_secs()));
         return HttpResponse::json(200, &out);
@@ -118,6 +120,7 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         }
 
         ("GET", "/api/v1/users") => handle_list_users(store, req, &account_id, &role),
+        ("POST", "/api/v1/users") => handle_create_user(store, req, &account_id, &role),
         ("DELETE", p) if p.starts_with("/api/v1/users/") => {
             let id = p.trim_start_matches("/api/v1/users/");
             handle_delete_user(store, id, &account_id, &role, &req.remote_ip)
@@ -155,6 +158,8 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         ("GET", "/api/v1/updates/releases") => handle_list_releases(store, &role),
         ("POST", "/api/v1/updates/releases") => handle_publish_release(store, req, &account_id, &role),
         ("POST", "/api/v1/updates/server/check") => handle_server_update_check(store, &role),
+        ("POST", "/api/v1/updates/server/apply") => handle_server_update_apply(store, req, &account_id, &role),
+        ("GET", "/api/v1/updates/server/status") => handle_server_update_status(store, &role),
 
         _ => HttpResponse::error(404, "NOT_FOUND", "مسیر درخواستی یافت نشد."),
     }
@@ -719,6 +724,7 @@ fn handle_stats_overview(store: &SharedStore, _account_id: &str, _role: &str) ->
         .count();
     let mut out = Json::obj();
     out.set("server_version", Json::from(env!("CARGO_PKG_VERSION")));
+    out.set("server_commit", Json::from(current_build_commit(&s)));
     out.set("resellers_count", Json::from(s.array("resellers").len()));
     out.set("admins_count", Json::from(s.array("admins").len()));
     out.set("users_count", Json::from(s.array("users").len()));
@@ -771,7 +777,13 @@ fn handle_create_reseller(store: &SharedStore, req: &HttpRequest, actor_id: &str
     if display_name.is_empty() || !email.contains('@') || password.len() < 10 {
         return HttpResponse::error(400, "VALIDATION_ERROR", "اطلاعات ریسلر ناقص یا نامعتبر است.");
     }
+    if display_name.eq_ignore_ascii_case("root") {
+        return HttpResponse::error(400, "RESERVED_NAME", "نام root برای مدیر ارشد رزرو شده است.");
+    }
     let mut s = store.lock().unwrap();
+    if s.has_display_name("resellers", display_name, None) {
+        return HttpResponse::error(409, "NAME_EXISTS", "ریسلر دیگری با این نام قبلاً ثبت شده است.");
+    }
     if s.find_account_by_email(&email).is_some() {
         return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
     }
@@ -837,6 +849,18 @@ fn handle_patch_reseller(store: &SharedStore, req: &HttpRequest, id: &str, actor
     if let Some(ms) = body.get_u32("max_concurrent_sessions") {
         if ms < used_s {
             return HttpResponse::error(409, "QUOTA_FLOOR_VIOLATION", "سقف نشست هم‌زمان کمتر از سهمیه تخصیص‌یافته است.");
+        }
+    }
+    if let Some(name) = body.get_str("display_name") {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return HttpResponse::error(400, "VALIDATION_ERROR", "نام ریسلر نمی‌تواند خالی باشد.");
+        }
+        if trimmed.eq_ignore_ascii_case("root") {
+            return HttpResponse::error(400, "RESERVED_NAME", "نام root برای مدیر ارشد رزرو شده است.");
+        }
+        if s.has_display_name("resellers", trimmed, Some(id)) {
+            return HttpResponse::error(409, "NAME_EXISTS", "ریسلر دیگری با این نام قبلاً ثبت شده است.");
         }
     }
     let mut updated = None;
@@ -906,7 +930,22 @@ fn handle_list_admins(store: &SharedStore, account_id: &str, role: &str) -> Http
         .filter(|a| {
             role == "root_admin" || my_reseller_id.as_deref() == a.get_str("reseller_id")
         })
-        .cloned()
+        .map(|a| {
+            let mut o = a.clone();
+            let rid = a.get_str("reseller_id").unwrap_or("");
+            let rname = if rid == "root" {
+                "مدیر ارشد (root)".to_owned()
+            } else {
+                s.array("resellers")
+                    .iter()
+                    .find(|r| r.get_str("id") == Some(rid))
+                    .and_then(|r| r.get_str("display_name"))
+                    .unwrap_or(rid)
+                    .to_owned()
+            };
+            o.set("reseller_name", Json::from(rname));
+            o
+        })
         .collect();
     let mut out = Json::obj();
     out.set("items", Json::Array(items));
@@ -922,25 +961,57 @@ fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, r
         Err(r) => return r,
     };
     let mut s = store.lock().unwrap();
-    let reseller_id = if role == "reseller" {
+    let (reseller_id, reseller_opt, reseller_name) = if role == "reseller" {
         match s
             .array("resellers")
             .iter()
             .find(|r| r.get_str("account_id") == Some(actor_id))
-            .and_then(|r| r.get_str("id"))
-            .map(|x| x.to_owned())
+            .cloned()
         {
-            Some(id) => id,
+            Some(r) => {
+                let id = r.get_str("id").unwrap_or("").to_owned();
+                let name = r.get_str("display_name").unwrap_or("").to_owned();
+                (id, Some(r), name)
+            }
             None => return HttpResponse::error(403, "FORBIDDEN_SCOPE", "ریسلر یافت نشد."),
         }
     } else {
-        body.get_str("reseller_id").unwrap_or("").to_owned()
+        let raw_reseller = body
+            .get_str("reseller_id")
+            .or_else(|| body.get_str("reseller"))
+            .or_else(|| body.get_str("reseller_name"))
+            .unwrap_or("");
+        match s.resolve_reseller_ref(raw_reseller) {
+            Ok(None) => ("root".to_owned(), None, "مدیر ارشد (root)".to_owned()),
+            Ok(Some(r)) => {
+                let id = r.get_str("id").unwrap_or("").to_owned();
+                let name = r.get_str("display_name").unwrap_or("").to_owned();
+                (id, Some(r), name)
+            }
+            Err("empty") => {
+                return HttpResponse::error(
+                    400,
+                    "VALIDATION_ERROR",
+                    "نام یا شناسه ریسلر (یا root برای مدیر ارشد) را وارد کنید.",
+                )
+            }
+            Err("ambiguous") => {
+                return HttpResponse::error(
+                    409,
+                    "AMBIGUOUS_RESELLER",
+                    "بیش از یک ریسلر با این نام وجود دارد؛ از شناسه یا ایمیل ریسلر استفاده کنید.",
+                )
+            }
+            Err(_) => {
+                return HttpResponse::error(
+                    404,
+                    "RESELLER_NOT_FOUND",
+                    "ریسلر مشخص‌شده یافت نشد (نام، ایمیل یا شناسه ریسلر یا root را وارد کنید).",
+                )
+            }
+        }
     };
 
-    let reseller = match s.array("resellers").iter().find(|r| r.get_str("id") == Some(&reseller_id)) {
-        Some(r) => r.clone(),
-        None => return HttpResponse::error(404, "RESELLER_NOT_FOUND", "ریسلر مشخص‌شده یافت نشد."),
-    };
     let display_name = body.get_str("display_name").unwrap_or("").trim();
     let email = body.get_str("email").unwrap_or("").trim().to_lowercase();
     let password = body.get_str("password").unwrap_or("");
@@ -949,16 +1020,27 @@ fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, r
     if display_name.is_empty() || !email.contains('@') || password.len() < 10 {
         return HttpResponse::error(400, "VALIDATION_ERROR", "اطلاعات مدیر ناقص یا نامعتبر است.");
     }
+    if display_name.eq_ignore_ascii_case("root") {
+        return HttpResponse::error(400, "RESERVED_NAME", "نام root برای مدیر ارشد رزرو شده است.");
+    }
+    if s.has_display_name("admins", display_name, None) {
+        return HttpResponse::error(409, "NAME_EXISTS", "مدیر دیگری با این نام قبلاً ثبت شده است.");
+    }
 
-    let (used_a, alloc_l, alloc_s) = s.reseller_usage(&reseller_id);
-    if used_a + 1 > reseller.get_u32("max_admins").unwrap_or(0) {
-        return HttpResponse::error(409, "QUOTA_ADMIN_LIMIT_REACHED", "سقف مجاز تعداد مدیران ریسلر تکمیل شده است.");
-    }
-    if alloc_l + max_live > reseller.get_u32("max_live_users").unwrap_or(0) {
-        return HttpResponse::error(409, "QUOTA_LIVE_LIMIT_REACHED", "مجموع کاربران زنده مدیران از سقف ریسلر بیشتر است.");
-    }
-    if alloc_s + max_sess > reseller.get_u32("max_concurrent_sessions").unwrap_or(0) {
-        return HttpResponse::error(409, "QUOTA_SESSION_LIMIT_REACHED", "مجموع نشست هم‌زمان مدیران از سقف ریسلر بیشتر است.");
+    if let Some(reseller) = &reseller_opt {
+        if !reseller.get_bool("is_active").unwrap_or(false) {
+            return HttpResponse::error(403, "RESELLER_INACTIVE", "ریسلر مربوطه غیرفعال است.");
+        }
+        let (used_a, alloc_l, alloc_s) = s.reseller_usage(&reseller_id);
+        if used_a + 1 > reseller.get_u32("max_admins").unwrap_or(0) {
+            return HttpResponse::error(409, "QUOTA_ADMIN_LIMIT_REACHED", "سقف مجاز تعداد مدیران ریسلر تکمیل شده است.");
+        }
+        if alloc_l + max_live > reseller.get_u32("max_live_users").unwrap_or(0) {
+            return HttpResponse::error(409, "QUOTA_LIVE_LIMIT_REACHED", "مجموع کاربران زنده مدیران از سقف ریسلر بیشتر است.");
+        }
+        if alloc_s + max_sess > reseller.get_u32("max_concurrent_sessions").unwrap_or(0) {
+            return HttpResponse::error(409, "QUOTA_SESSION_LIMIT_REACHED", "مجموع نشست هم‌زمان مدیران از سقف ریسلر بیشتر است.");
+        }
     }
     if s.find_account_by_email(&email).is_some() {
         return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
@@ -1001,6 +1083,7 @@ fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, r
     s.audit(Some(actor_id), role, "admin.created", &admin_id, &req.remote_ip, Json::obj());
     let _ = s.save();
 
+    adm.set("reseller_name", Json::from(reseller_name));
     adm.set("security_code_once", Json::from(sec_code));
     HttpResponse::json(201, &adm)
 }
@@ -1091,12 +1174,201 @@ fn handle_list_users(store: &SharedStore, req: &HttpRequest, actor_id: &str, rol
             let uid = u.get_str("id").unwrap_or("");
             let state = if live_map.contains_key(uid) { "live" } else { "offline" };
             o.set("presence", Json::from(state));
+            if let Some(acc) = u.get_str("account_id").and_then(|aid| s.find_account_by_id(aid)) {
+                o.set("full_name", Json::from(acc.get_str("full_name").unwrap_or("")));
+                o.set("email", Json::from(acc.get_str("email").unwrap_or("")));
+            }
+            let aid = u.get_str("admin_id").unwrap_or("");
+            let aname = if aid == "root" {
+                "مدیر ارشد (root)".to_owned()
+            } else {
+                s.array("admins")
+                    .iter()
+                    .find(|a| a.get_str("id") == Some(aid))
+                    .and_then(|a| a.get_str("display_name"))
+                    .unwrap_or(aid)
+                    .to_owned()
+            };
+            o.set("admin_name", Json::from(aname));
             o
         })
         .collect();
     let mut out = Json::obj();
     out.set("items", Json::Array(items));
     HttpResponse::json(200, &out)
+}
+
+fn handle_create_user(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    if !matches!(role, "root_admin" | "reseller" | "admin") {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "دسترسی مجاز نیست.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let full_name = body
+        .get_str("full_name")
+        .or_else(|| body.get_str("display_name"))
+        .unwrap_or("")
+        .trim();
+    let email = body.get_str("email").unwrap_or("").trim().to_lowercase();
+    let password = body.get_str("password").unwrap_or("");
+    if full_name.is_empty() || !email.contains('@') || password.len() < 10 {
+        return HttpResponse::error(
+            400,
+            "VALIDATION_ERROR",
+            "اطلاعات کاربر ناقص یا نامعتبر است (رمز حداقل ۱۰ کاراکتر).",
+        );
+    }
+
+    let mut s = store.lock().unwrap();
+    let (admin_id, reseller_id, admin_name) = if role == "admin" {
+        match s
+            .array("admins")
+            .iter()
+            .find(|a| a.get_str("account_id") == Some(actor_id))
+            .cloned()
+        {
+            Some(a) => {
+                if !a.get_bool("is_active").unwrap_or(false) {
+                    return HttpResponse::error(403, "ADMIN_INACTIVE", "مدیر مربوطه غیرفعال است.");
+                }
+                (
+                    a.get_str("id").unwrap_or("").to_owned(),
+                    a.get_str("reseller_id").unwrap_or("").to_owned(),
+                    a.get_str("display_name").unwrap_or("").to_owned(),
+                )
+            }
+            None => return HttpResponse::error(403, "FORBIDDEN_SCOPE", "مدیر یافت نشد."),
+        }
+    } else {
+        let my_reseller_id = if role == "reseller" {
+            match s
+                .array("resellers")
+                .iter()
+                .find(|r| r.get_str("account_id") == Some(actor_id))
+                .and_then(|r| r.get_str("id"))
+                .map(|x| x.to_owned())
+            {
+                Some(id) => Some(id),
+                None => return HttpResponse::error(403, "FORBIDDEN_SCOPE", "ریسلر یافت نشد."),
+            }
+        } else {
+            None
+        };
+        let raw_admin = body
+            .get_str("admin_id")
+            .or_else(|| body.get_str("admin"))
+            .or_else(|| body.get_str("admin_name"))
+            .unwrap_or("");
+        match s.resolve_admin_ref(raw_admin) {
+            Ok(None) => {
+                if role != "root_admin" {
+                    return HttpResponse::error(
+                        403,
+                        "FORBIDDEN_SCOPE",
+                        "فقط مدیر ارشد می‌تواند کاربر را مستقیماً زیرمجموعه root ایجاد کند.",
+                    );
+                }
+                ("root".to_owned(), "root".to_owned(), "مدیر ارشد (root)".to_owned())
+            }
+            Ok(Some(adm)) => {
+                let adm_res_id = adm.get_str("reseller_id").unwrap_or("").to_owned();
+                if let Some(ref my_rid) = my_reseller_id {
+                    if adm_res_id != *my_rid {
+                        return HttpResponse::error(
+                            403,
+                            "FORBIDDEN_SCOPE",
+                            "این مدیر زیرمجموعه شما نیست.",
+                        );
+                    }
+                }
+                if !adm.get_bool("is_active").unwrap_or(false) {
+                    return HttpResponse::error(403, "ADMIN_INACTIVE", "مدیر مربوطه غیرفعال است.");
+                }
+                (
+                    adm.get_str("id").unwrap_or("").to_owned(),
+                    adm_res_id,
+                    adm.get_str("display_name").unwrap_or("").to_owned(),
+                )
+            }
+            Err("empty") => {
+                return HttpResponse::error(
+                    400,
+                    "VALIDATION_ERROR",
+                    "نام یا شناسه مدیر (یا root برای مدیر ارشد) را وارد کنید.",
+                )
+            }
+            Err("ambiguous") => {
+                return HttpResponse::error(
+                    409,
+                    "AMBIGUOUS_ADMIN",
+                    "بیش از یک مدیر با این نام وجود دارد؛ از شناسه یا ایمیل مدیر استفاده کنید.",
+                )
+            }
+            Err(_) => {
+                return HttpResponse::error(
+                    404,
+                    "ADMIN_NOT_FOUND",
+                    "مدیر مشخص‌شده یافت نشد (نام، ایمیل یا شناسه مدیر یا root را وارد کنید).",
+                )
+            }
+        }
+    };
+
+    if s.find_account_by_email(&email).is_some() {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
+    }
+    let public_id = match s.allocate_public_id() {
+        Ok(pid) => pid,
+        Err(e) => return HttpResponse::error(500, "ID_ALLOC_FAILED", &e),
+    };
+    let pass_hash = match hash_secret(password) {
+        Ok(h) => h,
+        Err(_) => return HttpResponse::error(500, "INTERNAL", "خطای داخلی"),
+    };
+    let now = now_unix_secs();
+    let acc_id = random_uuid_v4();
+    let mut acc = Json::obj();
+    acc.set("id", Json::from(acc_id.clone()));
+    acc.set("role", Json::from("user"));
+    acc.set("full_name", Json::from(full_name));
+    acc.set("email", Json::from(email.clone()));
+    acc.set("email_verified", Json::from(true));
+    acc.set("phone", Json::from(""));
+    acc.set("phone_verified", Json::from(false));
+    acc.set("telegram", Json::from(""));
+    acc.set("telegram_verified", Json::from(false));
+    acc.set("preferred_mfa_channel", Json::from("email"));
+    acc.set("password_hash", Json::from(pass_hash));
+    acc.set("totp_enabled", Json::from(false));
+    acc.set("totp_secret", Json::from(""));
+    acc.set("status", Json::from("active"));
+    acc.set("lockout_strikes", Json::from(0u32));
+    acc.set("created_at", Json::from(now));
+    s.push("accounts", acc);
+
+    let user_id = random_uuid_v4();
+    let mut user = Json::obj();
+    user.set("id", Json::from(user_id.clone()));
+    user.set("account_id", Json::from(acc_id));
+    user.set("public_id", Json::from(public_id.clone()));
+    user.set("admin_id", Json::from(admin_id));
+    user.set("reseller_id", Json::from(reseller_id));
+    user.set("is_active", Json::from(true));
+    user.set("last_activity_at", Json::from(now));
+    user.set("created_at", Json::from(now));
+    s.push("users", user.clone());
+
+    let sec_code = s.create_security_code("user", &user_id).unwrap_or_default();
+    s.audit(Some(actor_id), role, "user.created", &public_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+
+    user.set("full_name", Json::from(full_name));
+    user.set("email", Json::from(email));
+    user.set("admin_name", Json::from(admin_name));
+    user.set("security_code_once", Json::from(sec_code));
+    HttpResponse::json(201, &user)
 }
 
 fn handle_delete_user(store: &SharedStore, id: &str, actor_id: &str, role: &str, ip: &str) -> HttpResponse {
@@ -1520,25 +1792,408 @@ fn handle_update_check(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
     HttpResponse::json(200, &out)
 }
 
+const DEFAULT_UPDATE_REPO: &str = "toofanusir-svg/NR";
+const DEFAULT_UPDATE_BRANCH: &str = "main";
+
+fn current_build_commit(store: &Store) -> String {
+    let baked = env!("NR_BUILD_COMMIT").trim();
+    if !baked.is_empty() && baked != "unknown" {
+        return baked.to_owned();
+    }
+    if let Some(dir) = store.path.parent() {
+        let marker = dir.join(".installed_commit");
+        if let Ok(raw) = fs::read_to_string(marker) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(7).collect();
+            }
+        }
+    }
+    "unknown".to_owned()
+}
+
+fn data_dir_of(store: &Store) -> std::path::PathBuf {
+    store
+        .path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn updater_enabled(store: &Store) -> bool {
+    data_dir_of(store).join(".updater_installed").exists()
+}
+
+fn is_valid_github_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return false;
+    }
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    owner.chars().all(ok) && name.chars().all(ok)
+}
+
+fn is_valid_git_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.contains("..")
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+}
+
+fn commits_match(current: &str, remote: &str) -> bool {
+    let c = current.trim().to_ascii_lowercase();
+    let r = remote.trim().to_ascii_lowercase();
+    if c.is_empty() || r.is_empty() || c == "unknown" || r == "unknown" {
+        return false;
+    }
+    let min_len = c.len().min(r.len());
+    min_len >= 7 && c[..min_len] == r[..min_len]
+}
+
+fn fetch_https_json(url: &str, bearer_token: Option<&str>) -> Result<(u16, String), String> {
+    let ua = format!("nr-server/{}", env!("CARGO_PKG_VERSION"));
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-L",
+        "--max-time",
+        "10",
+        "-H",
+        &format!("User-Agent: {ua}"),
+        "-H",
+        "Accept: application/vnd.github+json",
+    ]);
+    if let Some(tok) = bearer_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            cmd.args(["-H", &format!("Authorization: Bearer {trimmed}")]);
+        }
+    }
+    cmd.args(["-w", "\n%{http_code}", url]);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("اجرای curl ناموفق بود: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            "اتصال به سرور آپدیت ناموفق بود.".to_owned()
+        } else {
+            format!("خطای اتصال به سرور آپدیت: {err}")
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let (body, code_str) = match text.rsplit_once('\n') {
+        Some((b, c)) => (b, c.trim()),
+        None => ("", text.trim()),
+    };
+    let status: u16 = code_str
+        .parse()
+        .map_err(|_| "پاسخ نامعتبر از سرور آپدیت دریافت شد.".to_owned())?;
+    Ok((status, body.to_owned()))
+}
+
 fn handle_server_update_check(store: &SharedStore, role: &str) -> HttpResponse {
     if role != "root_admin" {
         return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
     }
-    let req = HttpRequest {
-        method: "GET".to_owned(),
-        path: "/api/v1/updates/check".to_owned(),
-        query: [
-            ("target".to_owned(), "server".to_owned()),
-            ("platform".to_owned(), "linux-x64".to_owned()),
-            ("current_version".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
-        ]
-        .into_iter()
-        .collect(),
-        headers: Default::default(),
-        body: Vec::new(),
-        remote_ip: "internal".to_owned(),
+
+    let current_ver = env!("CARGO_PKG_VERSION").to_owned();
+    let (current_commit, is_updater_on, local_latest) = {
+        let s = store.lock().unwrap();
+        let latest = s
+            .array("releases")
+            .iter()
+            .filter(|r| {
+                r.get_str("target") == Some("server")
+                    && r.get_str("platform") == Some("linux-x64")
+                    && r.get_str("channel") == Some("stable")
+            })
+            .max_by(|a, b| {
+                let va = nr_core::parse_semver(a.get_str("version").unwrap_or("0.0.0"));
+                let vb = nr_core::parse_semver(b.get_str("version").unwrap_or("0.0.0"));
+                va.cmp(&vb)
+            })
+            .cloned();
+        (current_build_commit(&s), updater_enabled(&s), latest)
     };
-    handle_update_check(store, &req)
+
+    let repo = std::env::var("NR_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_owned());
+    let branch = std::env::var("NR_UPDATE_BRANCH")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_BRANCH.to_owned());
+    let gh_token = std::env::var("NR_GITHUB_TOKEN").ok();
+    let custom_url = std::env::var("NR_UPDATE_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let mut update_available = false;
+    let mut source = "none";
+    let mut latest = Json::Null;
+    let mut check_errors: Vec<String> = Vec::new();
+    let mut remote_checked = false;
+
+    if let Some(url) = custom_url {
+        match fetch_https_json(&url, gh_token.as_deref()) {
+            Ok((200, body)) => match json::parse(&body) {
+                Ok(manifest) => {
+                    remote_checked = true;
+                    let rver = manifest.get_str("version").unwrap_or("").trim().to_owned();
+                    let rcommit = manifest.get_str("commit").unwrap_or("").trim().to_owned();
+                    let ver_newer = !rver.is_empty() && is_version_older(&current_ver, &rver);
+                    let commit_newer = !rcommit.is_empty()
+                        && current_commit != "unknown"
+                        && !commits_match(&current_commit, &rcommit);
+                    if ver_newer || commit_newer {
+                        update_available = true;
+                        source = "custom_manifest";
+                    }
+                    let mut info = Json::obj();
+                    info.set("version", Json::from(if rver.is_empty() { current_ver.clone() } else { rver }));
+                    info.set("commit", Json::from(rcommit.chars().take(7).collect::<String>()));
+                    info.set("download_url", Json::from(manifest.get_str("download_url").unwrap_or("")));
+                    info.set("notes", Json::from(manifest.get_str("notes").unwrap_or("")));
+                    latest = info;
+                }
+                Err(_) => check_errors.push("پاسخ JSON نامعتبر از NR_UPDATE_URL.".to_owned()),
+            },
+            Ok((code, _)) => check_errors.push(format!("خطای HTTP {code} از NR_UPDATE_URL.")),
+            Err(e) => check_errors.push(e),
+        }
+    } else if !is_valid_github_repo(&repo) || !is_valid_git_branch(&branch) {
+        check_errors.push("مقدار NR_UPDATE_REPO یا NR_UPDATE_BRANCH نامعتبر است.".to_owned());
+    } else {
+        // 1) Check GitHub Releases (404 simply means no published release tag yet)
+        let rel_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        match fetch_https_json(&rel_url, gh_token.as_deref()) {
+            Ok((200, body)) => {
+                if let Ok(rel) = json::parse(&body) {
+                    remote_checked = true;
+                    let tag = rel.get_str("tag_name").unwrap_or("").trim();
+                    let clean_ver = tag.trim_start_matches('v').trim_start_matches('V');
+                    if !clean_ver.is_empty() && is_version_older(&current_ver, clean_ver) {
+                        update_available = true;
+                        source = "github_release";
+                        let mut info = Json::obj();
+                        info.set("version", Json::from(clean_ver));
+                        info.set("tag", Json::from(tag));
+                        info.set("url", Json::from(rel.get_str("html_url").unwrap_or("")));
+                        info.set("notes", Json::from(rel.get_str("name").unwrap_or("")));
+                        latest = info;
+                    }
+                }
+            }
+            Ok((404, _)) => {
+                // No GitHub release published yet — fall through to branch commit check.
+            }
+            Ok((code, _)) => {
+                check_errors.push(format!("بررسی GitHub Release با کد HTTP {code} ناموفق بود."));
+            }
+            Err(e) => check_errors.push(e),
+        }
+
+        // 2) Check latest commit on the configured branch
+        if !update_available {
+            let commit_url = format!("https://api.github.com/repos/{repo}/commits/{branch}");
+            match fetch_https_json(&commit_url, gh_token.as_deref()) {
+                Ok((200, body)) => match json::parse(&body) {
+                    Ok(obj) => {
+                        remote_checked = true;
+                        let full_sha = obj.get_str("sha").unwrap_or("").trim();
+                        let short_sha: String = full_sha.chars().take(7).collect();
+                        let msg = obj
+                            .get("commit")
+                            .and_then(|c| c.get_str("message"))
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        let date = obj
+                            .get("commit")
+                            .and_then(|c| c.get("committer"))
+                            .and_then(|cm| cm.get_str("date"))
+                            .unwrap_or("")
+                            .to_owned();
+                        let html_url = obj.get_str("html_url").unwrap_or("").to_owned();
+                        let is_newer = !short_sha.is_empty()
+                            && !commits_match(&current_commit, full_sha);
+                        if is_newer {
+                            update_available = true;
+                            source = "github_commit";
+                        }
+                        let mut info = Json::obj();
+                        info.set("version", Json::from(current_ver.clone()));
+                        info.set("commit", Json::from(short_sha));
+                        info.set("full_commit", Json::from(full_sha));
+                        info.set("message", Json::from(msg));
+                        info.set("published_at", Json::from(date));
+                        info.set("url", Json::from(html_url));
+                        latest = info;
+                    }
+                    Err(_) => check_errors.push("پاسخ JSON نامعتبر از GitHub Commits.".to_owned()),
+                },
+                Ok((code, _)) => {
+                    check_errors.push(format!("بررسی آخرین کامیت GitHub با کد HTTP {code} ناموفق بود."));
+                }
+                Err(e) => {
+                    if !check_errors.iter().any(|x| x == &e) {
+                        check_errors.push(e);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) Fallback to local registry release if no remote update was found
+    if !update_available {
+        if let Some(rel) = local_latest {
+            let lver = rel.get_str("version").unwrap_or("0.1.0");
+            if is_version_older(&current_ver, lver) {
+                update_available = true;
+                source = "local_registry";
+                latest = rel;
+            }
+        }
+    }
+
+    let mut out = Json::obj();
+    out.set("current_version", Json::from(current_ver));
+    out.set("current_commit", Json::from(current_commit));
+    out.set("repo", Json::from(repo));
+    out.set("branch", Json::from(branch));
+    out.set("remote_checked", Json::from(remote_checked));
+    out.set("update_available", Json::from(update_available));
+    out.set("source", Json::from(source));
+    out.set("latest", latest);
+    out.set("updater_enabled", Json::from(is_updater_on));
+    out.set("apply_supported", Json::from(is_updater_on && update_available));
+    out.set(
+        "update_command",
+        Json::from("sudo bash /opt/nr/bin/update-server.sh --from-git"),
+    );
+    if !remote_checked && !check_errors.is_empty() {
+        out.set("check_error", Json::from(check_errors.join(" | ")));
+    } else if !check_errors.is_empty() {
+        out.set("check_warning", Json::from(check_errors.join(" | ")));
+    }
+    HttpResponse::json(200, &out)
+}
+
+fn handle_server_update_apply(
+    store: &SharedStore,
+    req: &HttpRequest,
+    actor_id: &str,
+    role: &str,
+) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
+    }
+    let body = parse_body(req).unwrap_or_else(|_| Json::obj());
+    let target_commit = body.get_str("commit").unwrap_or("").trim();
+    let target_version = body.get_str("version").unwrap_or("").trim();
+
+    let (data_dir, is_on) = {
+        let s = store.lock().unwrap();
+        (data_dir_of(&s), updater_enabled(&s))
+    };
+    if !is_on {
+        return HttpResponse::error(
+            409,
+            "UPDATER_NOT_ENABLED",
+            "آپدیت خودکار یک‌کلیکه هنوز روی این سرور فعال نشده است. یک‌بار روی سرور دستور sudo bash /opt/nr/bin/update-server.sh --from-git را اجرا کنید تا آپدیت فعال شود.",
+        );
+    }
+
+    let status_path = data_dir.join("update-status.json");
+    let now = now_unix_secs();
+    if let Ok(raw) = fs::read_to_string(&status_path) {
+        if let Ok(st) = json::parse(&raw) {
+            let state = st.get_str("state").unwrap_or("");
+            let updated_at = st.get_u64("updated_at").unwrap_or(0);
+            if matches!(state, "queued" | "updating") && now.saturating_sub(updated_at) < 900 {
+                return HttpResponse::error(
+                    409,
+                    "UPDATE_IN_PROGRESS",
+                    "یک عملیات آپدیت هم‌اکنون در حال اجرا است.",
+                );
+            }
+        }
+    }
+
+    let mut status = Json::obj();
+    status.set("state", Json::from("queued"));
+    status.set("message", Json::from("درخواست آپدیت ثبت شد و در حال شروع است..."));
+    status.set("target_commit", Json::from(target_commit));
+    status.set("target_version", Json::from(target_version));
+    status.set("updated_at", Json::from(now));
+
+    let status_tmp = data_dir.join("update-status.json.tmp");
+    if fs::write(&status_tmp, status.to_pretty_string().as_bytes()).is_ok() {
+        let _ = fs::rename(&status_tmp, &status_path);
+    }
+
+    let mut trigger = Json::obj();
+    trigger.set("requested_by", Json::from(actor_id));
+    trigger.set("requested_at", Json::from(now));
+    trigger.set("target_commit", Json::from(target_commit));
+    trigger.set("target_version", Json::from(target_version));
+    let req_tmp = data_dir.join("update-request.json.tmp");
+    let req_path = data_dir.join("update-request.json");
+    if let Err(e) = fs::write(&req_tmp, trigger.to_pretty_string().as_bytes())
+        .and_then(|_| fs::rename(&req_tmp, &req_path))
+    {
+        return HttpResponse::error(500, "TRIGGER_FAILED", &format!("ثبت درخواست آپدیت ناموفق بود: {e}"));
+    }
+
+    {
+        let mut s = store.lock().unwrap();
+        s.audit(
+            Some(actor_id),
+            role,
+            "server.update_requested",
+            if target_commit.is_empty() { target_version } else { target_commit },
+            &req.remote_ip,
+            Json::obj(),
+        );
+        let _ = s.save();
+    }
+
+    HttpResponse::json(202, &status)
+}
+
+fn handle_server_update_status(store: &SharedStore, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
+    }
+    let (data_dir, current_commit, is_on) = {
+        let s = store.lock().unwrap();
+        (data_dir_of(&s), current_build_commit(&s), updater_enabled(&s))
+    };
+    let status_path = data_dir.join("update-status.json");
+    let mut out = fs::read_to_string(&status_path)
+        .ok()
+        .and_then(|raw| json::parse(&raw).ok())
+        .unwrap_or_else(|| {
+            let mut o = Json::obj();
+            o.set("state", Json::from("idle"));
+            o.set("message", Json::from(""));
+            o
+        });
+    out.set("current_version", Json::from(env!("CARGO_PKG_VERSION")));
+    out.set("current_commit", Json::from(current_commit));
+    out.set("updater_enabled", Json::from(is_on));
+    HttpResponse::json(200, &out)
 }
 
 fn handle_update_download(store: &SharedStore, filename: &str) -> HttpResponse {
@@ -1559,5 +2214,359 @@ fn handle_update_download(store: &SharedStore, filename: &str) -> HttpResponse {
             resp
         }
         Err(_) => HttpResponse::error(500, "READ_ERROR", "خطا در خواندن فایل."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    fn test_store() -> (SharedStore, String, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nr-server-test-{}", random_uuid_v4()));
+        let store = Store::load_or_init(&dir, Some("test-ticket-secret".to_owned())).unwrap();
+        let root_id = store
+            .array("accounts")
+            .iter()
+            .find(|a| a.get_str("role") == Some("root_admin"))
+            .and_then(|a| a.get_str("id"))
+            .unwrap()
+            .to_owned();
+        (Arc::new(Mutex::new(store)), root_id, dir)
+    }
+
+    fn json_req(method: &str, path: &str, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: Default::default(),
+            headers: Default::default(),
+            body: body.as_bytes().to_vec(),
+            remote_ip: "127.0.0.1".to_owned(),
+        }
+    }
+
+    fn parse_resp(resp: &HttpResponse) -> Json {
+        json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn create_admin_and_user_by_name_id_and_root() {
+        let (store, root_id, dir) = test_store();
+
+        // Reserved "root" reseller name rejected
+        let r_bad = handle_create_reseller(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/resellers",
+                r#"{"display_name":"Root","email":"badroot@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(r_bad.status, 400);
+
+        // Create two resellers
+        let r1_resp = handle_create_reseller(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/resellers",
+                r#"{"display_name":"wwthcwre","email":"r1@nr.test","password":"StrongPassword123","max_admins":5,"max_live_users":100,"max_concurrent_sessions":20}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(r1_resp.status, 201);
+        let r1 = parse_resp(&r1_resp);
+        let r1_id = r1.get_str("id").unwrap().to_owned();
+        let r1_acc_id = r1.get_str("account_id").unwrap().to_owned();
+
+        // Duplicate reseller name rejected (case-insensitive)
+        let r_dup = handle_create_reseller(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/resellers",
+                r#"{"display_name":"WWTHCWRE","email":"r1dup@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(r_dup.status, 409);
+
+        // Create admin by reseller NAME (case-insensitive + whitespace)
+        let a1_resp = handle_create_admin(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/admins",
+                r#"{"reseller_id":"  WWTHCWRE  ","display_name":"AdminAlpha","email":"a1@nr.test","password":"StrongPassword123","max_live_users":20,"max_concurrent_sessions":5}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(a1_resp.status, 201);
+        let a1 = parse_resp(&a1_resp);
+        assert_eq!(a1.get_str("reseller_id"), Some(r1_id.as_str()));
+        assert_eq!(a1.get_str("reseller_name"), Some("wwthcwre"));
+
+        // Create admin by reseller UUID id (backward compatible)
+        let a2_body = format!(
+            r#"{{"reseller_id":"{r1_id}","display_name":"AdminBeta","email":"a2@nr.test","password":"StrongPassword123","max_live_users":10,"max_concurrent_sessions":3}}"#
+        );
+        let a2_resp = handle_create_admin(
+            &store,
+            &json_req("POST", "/api/v1/admins", &a2_body),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(a2_resp.status, 201);
+        let a2 = parse_resp(&a2_resp);
+        let a2_id = a2.get_str("id").unwrap().to_owned();
+
+        // Create admin under "root" (no reseller required, no reseller quota ceiling)
+        let a_root_resp = handle_create_admin(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/admins",
+                r#"{"reseller_id":" ROOT ","display_name":"AdminRoot","email":"aroot@nr.test","password":"StrongPassword123","max_live_users":500,"max_concurrent_sessions":100}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(a_root_resp.status, 201);
+        let a_root = parse_resp(&a_root_resp);
+        assert_eq!(a_root.get_str("reseller_id"), Some("root"));
+        assert_eq!(a_root.get_str("reseller_name"), Some("مدیر ارشد (root)"));
+
+        // Unknown reseller returns 404
+        let a_missing = handle_create_admin(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/admins",
+                r#"{"reseller_id":"nonexistent","display_name":"NoRes","email":"nores@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(a_missing.status, 404);
+
+        // Create user by admin NAME
+        let u1_resp = handle_create_user(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/users",
+                r#"{"admin_id":"adminalpha","full_name":"User One","email":"u1@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(u1_resp.status, 201);
+        let u1 = parse_resp(&u1_resp);
+        assert_eq!(u1.get_str("admin_id"), a1.get_str("id"));
+        assert_eq!(u1.get_str("reseller_id"), Some(r1_id.as_str()));
+        assert_eq!(u1.get_str("admin_name"), Some("AdminAlpha"));
+        assert_eq!(u1.get_str("public_id").unwrap().len(), 12);
+
+        // Create user by admin UUID id
+        let u2_body = format!(
+            r#"{{"admin_id":"{a2_id}","full_name":"User Two","email":"u2@nr.test","password":"StrongPassword123"}}"#
+        );
+        let u2_resp = handle_create_user(
+            &store,
+            &json_req("POST", "/api/v1/users", &u2_body),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(u2_resp.status, 201);
+        let u2 = parse_resp(&u2_resp);
+        assert_eq!(u2.get_str("admin_id"), Some(a2_id.as_str()));
+
+        // Create user directly under "root"
+        let u_root_resp = handle_create_user(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/users",
+                r#"{"admin_id":"root","full_name":"User Root","email":"uroot@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(u_root_resp.status, 201);
+        let u_root = parse_resp(&u_root_resp);
+        assert_eq!(u_root.get_str("admin_id"), Some("root"));
+        assert_eq!(u_root.get_str("reseller_id"), Some("root"));
+        assert_eq!(u_root.get_str("admin_name"), Some("مدیر ارشد (root)"));
+
+        // Reseller cannot create a user under "root" or under AdminRoot
+        let deny_root = handle_create_user(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/users",
+                r#"{"admin_id":"root","full_name":"Forbidden","email":"forb1@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &r1_acc_id,
+            "reseller",
+        );
+        assert_eq!(deny_root.status, 403);
+
+        let deny_other = handle_create_user(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/users",
+                r#"{"admin_id":"AdminRoot","full_name":"Forbidden","email":"forb2@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &r1_acc_id,
+            "reseller",
+        );
+        assert_eq!(deny_other.status, 403);
+
+        // Reseller CAN create a user under its own admin by name
+        let allow_own = handle_create_user(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/users",
+                r#"{"admin_id":"AdminAlpha","full_name":"Own User","email":"own@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &r1_acc_id,
+            "reseller",
+        );
+        assert_eq!(allow_own.status, 201);
+
+        // Reseller list_admins must NOT include AdminRoot
+        let res_admins = parse_resp(&handle_list_admins(&store, &r1_acc_id, "reseller"));
+        assert_eq!(res_admins.get("items").and_then(Json::as_array).unwrap().len(), 2);
+
+        // Root list_users includes enriched full_name, email, admin_name
+        let all_users = parse_resp(&handle_list_users(
+            &store,
+            &json_req("GET", "/api/v1/users", ""),
+            &root_id,
+            "root_admin",
+        ));
+        let items = all_users.get("items").and_then(Json::as_array).unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().any(|u| u.get_str("admin_name") == Some("مدیر ارشد (root)")
+            && u.get_str("full_name") == Some("User Root")
+            && u.get_str("email") == Some("uroot@nr.test")));
+
+        // Ambiguous legacy duplicate reseller name returns 409
+        {
+            let mut s = store.lock().unwrap();
+            let mut dup1 = Json::obj();
+            dup1.set("id", Json::from("dup-1"));
+            dup1.set("display_name", Json::from("DupRes"));
+            dup1.set("email", Json::from("d1@nr.test"));
+            dup1.set("is_active", Json::from(true));
+            let mut dup2 = Json::obj();
+            dup2.set("id", Json::from("dup-2"));
+            dup2.set("display_name", Json::from("dupres"));
+            dup2.set("email", Json::from("d2@nr.test"));
+            dup2.set("is_active", Json::from(true));
+            s.push("resellers", dup1);
+            s.push("resellers", dup2);
+        }
+        let ambig = handle_create_admin(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/admins",
+                r#"{"reseller_id":"dupres","display_name":"AmbigAdmin","email":"amb@nr.test","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(ambig.status, 409);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_update_helpers_and_apply_flow() {
+        assert!(is_valid_github_repo("toofanusir-svg/NR"));
+        assert!(!is_valid_github_repo("bad/repo/extra"));
+        assert!(!is_valid_github_repo("bad;rm -rf /"));
+        assert!(is_valid_git_branch("main"));
+        assert!(is_valid_git_branch("release/v1.0"));
+        assert!(!is_valid_git_branch("../evil"));
+        assert!(!is_valid_git_branch("main;whoami"));
+        assert!(commits_match("84c677a", "84c677a1234567890abcdef"));
+        assert!(!commits_match("84c677a", "deadbeef1234567890"));
+        assert!(!commits_match("unknown", "84c677a"));
+
+        let (store, root_id, dir) = test_store();
+
+        // Non-root cannot access update apply or status
+        assert_eq!(
+            handle_server_update_apply(
+                &store,
+                &json_req("POST", "/api/v1/updates/server/apply", "{}"),
+                "someone",
+                "admin",
+            )
+            .status,
+            403
+        );
+        assert_eq!(handle_server_update_status(&store, "reseller").status, 403);
+
+        // Before .updater_installed exists, apply returns 409 UPDATER_NOT_ENABLED
+        let not_enabled = handle_server_update_apply(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/updates/server/apply",
+                r#"{"commit":"abcdef1234567","version":"0.2.0"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(not_enabled.status, 409);
+
+        // Idle status initially
+        let st0 = parse_resp(&handle_server_update_status(&store, "root_admin"));
+        assert_eq!(st0.get_str("state"), Some("idle"));
+        assert_eq!(st0.get_bool("updater_enabled"), Some(false));
+
+        // Enable updater marker and trigger apply
+        fs::write(dir.join(".updater_installed"), b"").unwrap();
+        let applied = handle_server_update_apply(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/updates/server/apply",
+                r#"{"commit":"abcdef1234567","version":"0.2.0"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(applied.status, 202);
+        assert!(dir.join("update-request.json").exists());
+
+        // Second apply while queued is rejected with 409
+        let dup = handle_server_update_apply(
+            &store,
+            &json_req("POST", "/api/v1/updates/server/apply", "{}"),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(dup.status, 409);
+
+        // Status reflects queued update
+        let st1 = parse_resp(&handle_server_update_status(&store, "root_admin"));
+        assert_eq!(st1.get_str("state"), Some("queued"));
+        assert_eq!(st1.get_str("target_commit"), Some("abcdef1234567"));
+        assert_eq!(st1.get_bool("updater_enabled"), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

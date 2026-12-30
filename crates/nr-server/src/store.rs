@@ -259,6 +259,33 @@ impl Store {
         (admins, alloc_live, alloc_sess)
     }
 
+    /// Resolves a reseller by `"root"`, exact UUID `id`, case-insensitive `display_name`, or `email`.
+    /// Returns `Ok(None)` when `raw` refers to `"root"`.
+    pub fn resolve_reseller_ref(&self, raw: &str) -> Result<Option<Json>, &'static str> {
+        resolve_named_ref(self.array("resellers"), raw)
+    }
+
+    /// Resolves an admin by `"root"`, exact UUID `id`, case-insensitive `display_name`, or `email`.
+    /// Returns `Ok(None)` when `raw` refers to `"root"`.
+    pub fn resolve_admin_ref(&self, raw: &str) -> Result<Option<Json>, &'static str> {
+        resolve_named_ref(self.array("admins"), raw)
+    }
+
+    /// Checks whether a display name is already taken (case-insensitive) in a collection.
+    pub fn has_display_name(&self, collection: &str, name: &str, exclude_id: Option<&str>) -> bool {
+        let target = name.trim().to_lowercase();
+        self.array(collection).iter().any(|item| {
+            if let Some(ex) = exclude_id {
+                if item.get_str("id") == Some(ex) {
+                    return false;
+                }
+            }
+            item.get_str("display_name")
+                .map(|n| n.trim().to_lowercase() == target)
+                .unwrap_or(false)
+        })
+    }
+
     pub fn find_security_code_owner(&self, scope: &str, raw_code: &str) -> Option<String> {
         for c in self.array("security_codes") {
             if c.get_str("scope") == Some(scope) && c.get_bool("is_active").unwrap_or(false) {
@@ -389,6 +416,47 @@ impl Store {
             }
         }
         counts
+    }
+}
+
+fn resolve_named_ref(items: &[Json], raw: &str) -> Result<Option<Json>, &'static str> {
+    let q = raw.trim();
+    if q.is_empty() {
+        return Err("empty");
+    }
+    if q.eq_ignore_ascii_case("root") {
+        return Ok(None);
+    }
+    if let Some(exact) = items.iter().find(|it| it.get_str("id") == Some(q)) {
+        return Ok(Some(exact.clone()));
+    }
+    let ql = q.to_lowercase();
+    let email_matches: Vec<&Json> = items
+        .iter()
+        .filter(|it| {
+            it.get_str("email")
+                .map(|e| e.trim().to_lowercase() == ql)
+                .unwrap_or(false)
+        })
+        .collect();
+    if email_matches.len() == 1 {
+        return Ok(Some(email_matches[0].clone()));
+    }
+    if email_matches.len() > 1 {
+        return Err("ambiguous");
+    }
+    let name_matches: Vec<&Json> = items
+        .iter()
+        .filter(|it| {
+            it.get_str("display_name")
+                .map(|n| n.trim().to_lowercase() == ql)
+                .unwrap_or(false)
+        })
+        .collect();
+    match name_matches.len() {
+        1 => Ok(Some(name_matches[0].clone())),
+        n if n > 1 => Err("ambiguous"),
+        _ => Err("not_found"),
     }
 }
 
