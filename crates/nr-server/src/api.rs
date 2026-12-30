@@ -73,6 +73,10 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         ("GET", "/api/v1/sessions/frame") => return handle_session_frame_download(store, req),
         ("POST", "/api/v1/sessions/input") => return handle_session_input_push(store, req),
         ("GET", "/api/v1/sessions/input") => return handle_session_input_pop(store, req),
+        ("POST", "/api/v1/sessions/p2p/signal") => return handle_session_p2p_signal_post(store, req),
+        ("GET", "/api/v1/sessions/p2p/signal") => return handle_session_p2p_signal_get(store, req),
+        ("POST", "/api/v1/sessions/tunnel") => return handle_session_tunnel_push(store, req),
+        ("GET", "/api/v1/sessions/tunnel") => return handle_session_tunnel_pop(store, req),
         _ => {}
     }
 
@@ -2766,6 +2770,7 @@ fn register_live_session(
 ) -> (String, String) {
     let sup_tok = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![2u8; 16]));
     let see_tok = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![3u8; 16]));
+    let p2p_key_hex = hex_encode(&random_bytes(32).unwrap_or_else(|_| vec![4u8; 32]));
     let mut h = hub.lock().unwrap();
     h.prune_stale(now);
     h.sessions.insert(
@@ -2779,6 +2784,13 @@ fn register_live_session(
             protocol: normalize_protocol(protocol),
             supporter_token: sup_tok.clone(),
             supportee_token: see_tok.clone(),
+            p2p_key_hex,
+            supporter_candidates: Vec::new(),
+            supportee_candidates: Vec::new(),
+            supporter_mode: "p2p_probing".to_owned(),
+            supportee_mode: "p2p_probing".to_owned(),
+            supporter_rtt_ms: 0,
+            supportee_rtt_ms: 0,
             state: "pending".to_owned(),
             created_at: now,
             updated_at: now,
@@ -2788,6 +2800,8 @@ fn register_live_session(
             frame_content_type: "image/jpeg".to_owned(),
             frame_bytes: Vec::new(),
             input_queue: std::collections::VecDeque::new(),
+            tunnel_to_host: std::collections::VecDeque::new(),
+            tunnel_to_viewer: std::collections::VecDeque::new(),
         },
     );
     (sup_tok, see_tok)
@@ -2850,6 +2864,12 @@ fn handle_session_status(store: &SharedStore, req: &HttpRequest) -> HttpResponse
     out.set("frame_seq", Json::from(sess.frame_seq));
     out.set("frame_width", Json::from(sess.frame_width));
     out.set("frame_height", Json::from(sess.frame_height));
+    out.set("p2p_key", Json::from(sess.p2p_key_hex.clone()));
+    out.set("stun_port", Json::from(nr_stun_port() as u32));
+    out.set("supporter_mode", Json::from(sess.supporter_mode.clone()));
+    out.set("supportee_mode", Json::from(sess.supportee_mode.clone()));
+    out.set("supporter_rtt_ms", Json::from(sess.supporter_rtt_ms));
+    out.set("supportee_rtt_ms", Json::from(sess.supportee_rtt_ms));
     HttpResponse::json(200, &out)
 }
 
@@ -2876,6 +2896,8 @@ fn handle_session_end(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         sess.updated_at = now;
         sess.frame_bytes.clear();
         sess.input_queue.clear();
+        sess.tunnel_to_host.clear();
+        sess.tunnel_to_viewer.clear();
     }
     let mut out = Json::obj();
     out.set("session_id", Json::from(sid));
@@ -3085,6 +3107,211 @@ fn handle_session_input_pop(store: &SharedStore, req: &HttpRequest) -> HttpRespo
     out.set("protocol", Json::from(protocol));
     out.set("events", Json::Array(events));
     HttpResponse::json(200, &out)
+}
+
+fn nr_stun_port() -> u16 {
+    std::env::var("NR_STUN_BIND")
+        .ok()
+        .and_then(|s| s.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
+        .unwrap_or(21116)
+}
+
+fn sanitize_p2p_mode(raw: &str) -> String {
+    match raw.trim() {
+        "direct_lan" | "direct_udp" | "relay_fallback" | "p2p_probing" => raw.trim().to_owned(),
+        _ => "p2p_probing".to_owned(),
+    }
+}
+
+fn build_p2p_signal_json(sess: &crate::store::LiveSession, is_sup: bool) -> Json {
+    let peer_cands = if is_sup {
+        &sess.supportee_candidates
+    } else {
+        &sess.supporter_candidates
+    };
+    let (peer_mode, peer_rtt) = if is_sup {
+        (&sess.supportee_mode, sess.supportee_rtt_ms)
+    } else {
+        (&sess.supporter_mode, sess.supporter_rtt_ms)
+    };
+    let mut out = Json::obj();
+    out.set("session_id", Json::from(sess.session_id.clone()));
+    out.set("state", Json::from(sess.state.clone()));
+    out.set("protocol", Json::from(sess.protocol.clone()));
+    out.set("p2p_key", Json::from(sess.p2p_key_hex.clone()));
+    out.set("stun_port", Json::from(nr_stun_port() as u32));
+    out.set(
+        "peer_candidates",
+        Json::Array(peer_cands.iter().cloned().map(Json::from).collect()),
+    );
+    out.set("peer_mode", Json::from(peer_mode.clone()));
+    out.set("peer_rtt_ms", Json::from(peer_rtt));
+    out
+}
+
+fn handle_session_p2p_signal_post(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let sid = body.get_str("session_id").unwrap_or("").trim();
+    let token = body.get_str("token").unwrap_or("").trim();
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let mut h = hub.lock().unwrap();
+    let Some(sess) = h.sessions.get_mut(sid) else {
+        return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+    };
+    let is_sup = nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes());
+    let is_see = nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes());
+    if !is_sup && !is_see {
+        return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+    }
+    sess.updated_at = now;
+
+    if let Some(arr) = body.get("candidates").and_then(Json::as_array) {
+        let mut valid: Vec<String> = Vec::new();
+        for item in arr.iter().take(16) {
+            if let Some(cand) = item.as_str() {
+                let trimmed = cand.trim();
+                if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+                    let s = addr.to_string();
+                    if !valid.contains(&s) && !addr.ip().is_unspecified() && addr.port() > 0 {
+                        valid.push(s);
+                    }
+                }
+            }
+        }
+        if !valid.is_empty() {
+            if is_sup {
+                sess.supporter_candidates = valid;
+            } else {
+                sess.supportee_candidates = valid;
+            }
+        }
+    }
+    if let Some(m) = body.get_str("mode") {
+        let mode = sanitize_p2p_mode(m);
+        if is_sup {
+            sess.supporter_mode = mode;
+        } else {
+            sess.supportee_mode = mode;
+        }
+    }
+    if let Some(rtt) = body.get_u32("rtt_ms") {
+        if is_sup {
+            sess.supporter_rtt_ms = rtt;
+        } else {
+            sess.supportee_rtt_ms = rtt;
+        }
+    }
+    let out = build_p2p_signal_json(sess, is_sup);
+    HttpResponse::json(200, &out)
+}
+
+fn handle_session_p2p_signal_get(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let sid = req.query_param("session_id").unwrap_or("");
+    let token = req.query_param("token").unwrap_or("");
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let h = hub.lock().unwrap();
+    let Some(sess) = h.sessions.get(sid) else {
+        return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+    };
+    let is_sup = nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes());
+    let is_see = nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes());
+    if !is_sup && !is_see {
+        return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+    }
+    let out = build_p2p_signal_json(sess, is_sup);
+    HttpResponse::json(200, &out)
+}
+
+/// Pushes ordered, E2EE-encrypted TCP tunnel packets (used for zero-config NAT-safe RDP).
+fn handle_session_tunnel_push(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let sid = body.get_str("session_id").unwrap_or("").trim();
+    let token = body.get_str("token").unwrap_or("").trim();
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let mut h = hub.lock().unwrap();
+    let Some(sess) = h.sessions.get_mut(sid) else {
+        return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+    };
+    let is_sup = nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes());
+    let is_see = nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes());
+    if !is_sup && !is_see {
+        return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+    }
+    if sess.state != "active" {
+        return HttpResponse::error(409, "SESSION_NOT_ACTIVE", "نشست فعال نیست.");
+    }
+    sess.updated_at = now;
+    let queue = if is_sup {
+        &mut sess.tunnel_to_host
+    } else {
+        &mut sess.tunnel_to_viewer
+    };
+    if let Some(packets) = body.get("packets").and_then(Json::as_array) {
+        for pkt in packets.iter().take(64) {
+            if queue.len() >= 1024 {
+                queue.pop_front();
+            }
+            queue.push_back(pkt.clone());
+        }
+    }
+    HttpResponse::no_content()
+}
+
+/// Long-polls incoming E2EE-encrypted TCP tunnel packets for the caller.
+fn handle_session_tunnel_pop(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let sid = req.query_param("session_id").unwrap_or("");
+    let token = req.query_param("token").unwrap_or("");
+    let wait_ms: u64 = req
+        .query_param("wait_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(150)
+        .min(600);
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        let now = now_unix_secs();
+        {
+            let mut h = hub.lock().unwrap();
+            let Some(sess) = h.sessions.get_mut(sid) else {
+                return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+            };
+            let is_sup = nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes());
+            let is_see = nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes());
+            if !is_sup && !is_see {
+                return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+            }
+            sess.updated_at = now;
+            let queue = if is_sup {
+                &mut sess.tunnel_to_viewer
+            } else {
+                &mut sess.tunnel_to_host
+            };
+            if !queue.is_empty() || sess.state != "active" || std::time::Instant::now() >= deadline {
+                let mut drained = Vec::new();
+                while drained.len() < 64 {
+                    if let Some(p) = queue.pop_front() {
+                        drained.push(p);
+                    } else {
+                        break;
+                    }
+                }
+                let mut out = Json::obj();
+                out.set("state", Json::from(sess.state.clone()));
+                out.set("protocol", Json::from(sess.protocol.clone()));
+                out.set("packets", Json::Array(drained));
+                return HttpResponse::json(200, &out);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
 }
 
 fn handle_terminate_session(store: &SharedStore, id: &str, actor_id: &str, role: &str, ip: &str) -> HttpResponse {
@@ -5125,6 +5352,111 @@ mod tests {
 
         let profile = parse_resp(&handle_get_user(&store, user_id, _root_id.as_str(), "root_admin"));
         assert_eq!(profile.get_str("last_ip"), Some("172.18.102.77"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2p_signaling_and_encrypted_rdp_tunnel() {
+        let (store, root_id, dir) = test_store();
+        {
+            let mut s = store.lock().unwrap();
+            let mut u = Json::obj();
+            u.set("id", Json::from("usr-nat-1"));
+            u.set("account_id", Json::from("acc-nat-1"));
+            u.set("public_id", Json::from("444444444444"));
+            u.set("admin_id", Json::from("root"));
+            u.set("reseller_id", Json::from("root"));
+            u.set("is_active", Json::from(true));
+            s.push("users", u);
+        }
+
+        let sresp = parse_resp(&handle_request_remote_session(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/request",
+                r#"{"target_public_id":"444444444444","protocol":"video_stream"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        ));
+        let sid = sresp.get_str("session_id").unwrap().to_owned();
+        let sup_tok = sresp.get_str("supporter_token").unwrap().to_owned();
+        let see_tok = {
+            let s = store.lock().unwrap();
+            let h = s.hub.lock().unwrap();
+            h.sessions.get(&sid).unwrap().supportee_token.clone()
+        };
+
+        // Supporter & supportee share the exact same public NAT IP (185.5.5.5) with different ports
+        let sup_sig = parse_resp(&handle_session_p2p_signal_post(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/p2p/signal",
+                &format!(
+                    r#"{{"session_id":"{sid}","token":"{sup_tok}","candidates":["192.168.1.10:50001","185.5.5.5:41001","not-an-ip"],"mode":"p2p_probing"}}"#
+                ),
+            ),
+        ));
+        let see_sig = parse_resp(&handle_session_p2p_signal_post(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/p2p/signal",
+                &format!(
+                    r#"{{"session_id":"{sid}","token":"{see_tok}","candidates":["10.0.0.20:50002","185.5.5.5:41002"],"mode":"direct_udp","rtt_ms":18}}"#
+                ),
+            ),
+        ));
+        let k1 = sup_sig.get_str("p2p_key").unwrap();
+        assert_eq!(k1.len(), 64);
+        assert_eq!(Some(k1), see_sig.get_str("p2p_key"));
+        // Supportee sees only valid supporter candidates
+        let sup_cands = see_sig.get("peer_candidates").and_then(Json::as_array).unwrap();
+        assert_eq!(sup_cands.len(), 2);
+        assert_eq!(sup_cands[0].as_str(), Some("192.168.1.10:50001"));
+        assert_eq!(sup_cands[1].as_str(), Some("185.5.5.5:41001"));
+
+        // Supporter now sees supportee's candidates and RTT
+        let mut get_req = json_req("GET", "/api/v1/sessions/p2p/signal", "");
+        get_req.query.insert("session_id".to_owned(), sid.clone());
+        get_req.query.insert("token".to_owned(), sup_tok.clone());
+        let sup_poll = parse_resp(&handle_session_p2p_signal_get(&store, &get_req));
+        assert_eq!(sup_poll.get_str("peer_mode"), Some("direct_udp"));
+        assert_eq!(sup_poll.get_u32("peer_rtt_ms"), Some(18));
+
+        // Activate session, then verify ordered bidirectional RDP tunnel queues
+        let _ = handle_session_respond(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/respond",
+                &format!(r#"{{"session_id":"{sid}","supportee_token":"{see_tok}","accept":true}}"#),
+            ),
+        );
+        let push_r = handle_session_tunnel_push(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/tunnel",
+                &format!(
+                    r#"{{"session_id":"{sid}","token":"{sup_tok}","packets":[{{"conn_id":1,"op":"open"}},{{"conn_id":1,"op":"data","n":"abc","d":"xyz"}}]}}"#
+                ),
+            ),
+        );
+        assert_eq!(push_r.status, 204);
+
+        let mut pop_req = json_req("GET", "/api/v1/sessions/tunnel", "");
+        pop_req.query.insert("session_id".to_owned(), sid.clone());
+        pop_req.query.insert("token".to_owned(), see_tok.clone());
+        pop_req.query.insert("wait_ms".to_owned(), "10".to_owned());
+        let popped = parse_resp(&handle_session_tunnel_pop(&store, &pop_req));
+        let pkts = popped.get("packets").and_then(Json::as_array).unwrap();
+        assert_eq!(pkts.len(), 2);
+        assert_eq!(pkts[0].get_str("op"), Some("open"));
+        assert_eq!(pkts[1].get_str("d"), Some("xyz"));
 
         let _ = fs::remove_dir_all(&dir);
     }

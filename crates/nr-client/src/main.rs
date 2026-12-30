@@ -8,6 +8,7 @@
 //! browser CORS/TLS blocking.
 
 mod desktop;
+mod p2p;
 
 use nr_core::http::{read_request, HttpResponse};
 use nr_crypto::rand::random_uuid_v4;
@@ -33,6 +34,14 @@ struct ActiveShare {
     session_id: String,
     token: String,
     stop: Arc<AtomicBool>,
+    p2p: Option<Arc<p2p::P2pSession>>,
+}
+
+#[derive(Clone)]
+struct ActiveViewer {
+    session_id: String,
+    stop: Arc<AtomicBool>,
+    p2p: Arc<p2p::P2pSession>,
 }
 
 #[derive(Clone)]
@@ -43,6 +52,7 @@ struct ClientState {
     last_error: String,
     pending_sessions: Vec<Json>,
     active_share: Option<ActiveShare>,
+    active_viewer: Option<ActiveViewer>,
     share_status: String,
     auth_token: Option<String>,
     auth_public_id: Option<String>,
@@ -512,6 +522,22 @@ fn start_host_share(
     } else {
         "video_stream".to_owned()
     }));
+    let (server_url, insecure) = {
+        let st = state.lock().unwrap();
+        (st.server_url(), st.allow_insecure_tls())
+    };
+    let lan_ip = detect_lan_ip(&server_url);
+    let p2p_opt = p2p::P2pSession::start(
+        server_url,
+        insecure,
+        session_id.clone(),
+        supportee_token.clone(),
+        false,
+        lan_ip,
+        Arc::clone(&stop),
+    )
+    .ok();
+
     {
         let mut st = state.lock().unwrap();
         if let Some(prev) = st.active_share.take() {
@@ -521,8 +547,9 @@ fn start_host_share(
             session_id: session_id.clone(),
             token: supportee_token.clone(),
             stop: Arc::clone(&stop),
+            p2p: p2p_opt.clone(),
         });
-        st.share_status = "در حال اشتراک صفحه...".to_owned();
+        st.share_status = "در حال اشتراک صفحه (مذاکره P2P...)".to_owned();
         st.pending_sessions
             .retain(|p| p.get_str("session_id") != Some(&session_id));
     }
@@ -534,55 +561,81 @@ fn start_host_share(
     let in_stop = Arc::clone(&stop);
     let in_quality = Arc::clone(&quality);
     let in_protocol = Arc::clone(&protocol);
+    let in_p2p = p2p_opt.clone();
     thread::spawn(move || {
+        let mut last_poll = std::time::Instant::now() - Duration::from_secs(10);
         while !in_stop.load(Ordering::Relaxed) {
-            let (server_url, insecure) = {
-                let st = in_state.lock().unwrap();
-                (st.server_url(), st.allow_insecure_tls())
+            // Drain direct P2P input immediately (zero server latency!)
+            if let Some(ref p) = in_p2p {
+                for ev in p.pop_input_events() {
+                    desktop::inject_input_event(&ev);
+                }
+            }
+            let direct = in_p2p
+                .as_ref()
+                .map(|p| p.is_direct_connected())
+                .unwrap_or(false);
+            let poll_interval = if direct {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_millis(45)
             };
-            let url = format!("{server_url}/api/v1/sessions/input?session_id={in_sid}&token={in_tok}");
-            if let Ok((200, body)) = curl_request("GET", &url, None, None, insecure) {
-                if let Ok(j) = json::parse(&String::from_utf8_lossy(&body)) {
-                    let s = j.get_str("state").unwrap_or("active");
-                    if s != "active" {
+            if last_poll.elapsed() >= poll_interval {
+                last_poll = std::time::Instant::now();
+                let (server_url, insecure) = {
+                    let st = in_state.lock().unwrap();
+                    (st.server_url(), st.allow_insecure_tls())
+                };
+                let url = format!("{server_url}/api/v1/sessions/input?session_id={in_sid}&token={in_tok}");
+                match curl_request("GET", &url, None, None, insecure) {
+                    Ok((200, body)) => {
+                        if let Ok(j) = json::parse(&String::from_utf8_lossy(&body)) {
+                            let s = j.get_str("state").unwrap_or("active");
+                            if s != "active" {
+                                in_stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            if let Some(q) = j.get_str("quality") {
+                                if matches!(q, "speed_priority" | "balanced" | "quality_priority") {
+                                    let mut ql = in_quality.lock().unwrap();
+                                    if *ql != q {
+                                        *ql = q.to_owned();
+                                    }
+                                }
+                            }
+                            if let Some(p) = j.get_str("protocol") {
+                                if matches!(p, "video_stream" | "vnc_frame" | "rdp") {
+                                    let mut pl = in_protocol.lock().unwrap();
+                                    if *pl != p {
+                                        *pl = p.to_owned();
+                                    }
+                                }
+                            }
+                            if let Some(events) = j.get("events").and_then(Json::as_array) {
+                                for ev in events {
+                                    desktop::inject_input_event(ev);
+                                }
+                            }
+                        }
+                    }
+                    Ok((404, _)) | Ok((403, _)) => {
                         in_stop.store(true, Ordering::Relaxed);
                         break;
                     }
-                    if let Some(q) = j.get_str("quality") {
-                        if matches!(q, "speed_priority" | "balanced" | "quality_priority") {
-                            let mut ql = in_quality.lock().unwrap();
-                            if *ql != q {
-                                *ql = q.to_owned();
-                            }
-                        }
-                    }
-                    if let Some(p) = j.get_str("protocol") {
-                        if matches!(p, "video_stream" | "vnc_frame" | "rdp") {
-                            let mut pl = in_protocol.lock().unwrap();
-                            if *pl != p {
-                                *pl = p.to_owned();
-                            }
-                        }
-                    }
-                    if let Some(events) = j.get("events").and_then(Json::as_array) {
-                        for ev in events {
-                            desktop::inject_input_event(ev);
-                        }
-                    }
+                    _ => {}
                 }
-            } else if let Ok((404, _)) = curl_request("GET", &url, None, None, insecure) {
-                in_stop.store(true, Ordering::Relaxed);
-                break;
             }
-            thread::sleep(Duration::from_millis(45));
+            thread::sleep(Duration::from_millis(12));
         }
     });
 
-    // Screen capture (DPI-aware full virtual desktop, GDI+ JPEG quality) + protocol-aware upload thread
+    // Screen capture (DPI-aware full virtual desktop, GDI+ JPEG quality) + P2P-first / relay-fallback upload
+    let tx_p2p = p2p_opt;
     thread::spawn(move || {
         let mut last_hash: u64 = 0;
         let mut last_quality = String::new();
         let mut last_protocol = String::new();
+        let mut last_relay_keepalive = std::time::Instant::now() - Duration::from_secs(10);
         while !stop.load(Ordering::Relaxed) {
             let (server_url, insecure) = {
                 let st = state.lock().unwrap();
@@ -591,8 +644,13 @@ fn start_host_share(
             let q = quality.lock().unwrap().clone();
             let p = protocol.lock().unwrap().clone();
             if p == "rdp" {
+                let rdp_msg = tx_p2p
+                    .as_ref()
+                    .map(|ps| ps.rdp_status.lock().unwrap().clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "حالت RDP فعال است (منتظر اتصال تونل رمزنگاری‌شده)".to_owned());
                 let mut st = state.lock().unwrap();
-                st.share_status = "حالت RDP فعال است (منتظر اتصال mstsc.exe)".to_owned();
+                st.share_status = rdp_msg;
                 drop(st);
                 thread::sleep(Duration::from_millis(400));
                 continue;
@@ -606,6 +664,38 @@ fn start_host_share(
                         continue;
                     }
                     let kb = jpeg.len() / 1024;
+                    let p2p_direct = tx_p2p
+                        .as_ref()
+                        .map(|ps| ps.is_direct_connected())
+                        .unwrap_or(false);
+                    if p2p_direct {
+                        if let Some(ref ps) = tx_p2p {
+                            if ps.send_frame_jpeg(w, h, &jpeg) {
+                                last_hash = hval;
+                                last_quality = q.clone();
+                                last_protocol = p.clone();
+                                let mode_lbl = if ps.mode_string() == "direct_lan" {
+                                    "P2P مستقیم LAN"
+                                } else {
+                                    "P2P مستقیم NAT"
+                                };
+                                let rtt = ps.rtt_ms();
+                                let mut st = state.lock().unwrap();
+                                st.share_status = format!("{mode_lbl} ({rtt}ms) • {w}×{h} • {kb} KB • {q}");
+                                drop(st);
+                                // Also refresh server copy rarely so initial viewer render never sees blank screen
+                                if last_relay_keepalive.elapsed() >= Duration::from_secs(5) {
+                                    last_relay_keepalive = std::time::Instant::now();
+                                    let url = format!(
+                                        "{server_url}/api/v1/sessions/frame?session_id={session_id}&token={supportee_token}&w={w}&h={h}"
+                                    );
+                                    let _ = curl_request_bytes("POST", &url, None, "image/jpeg", Some(&jpeg), insecure, 5);
+                                }
+                                thread::sleep(Duration::from_millis(prof.capture_delay_ms.min(35)));
+                                continue;
+                            }
+                        }
+                    }
                     let url = format!(
                         "{server_url}/api/v1/sessions/frame?session_id={session_id}&token={supportee_token}&w={w}&h={h}"
                     );
@@ -614,7 +704,7 @@ fn start_host_share(
                             last_hash = hval;
                             last_quality = q.clone();
                             last_protocol = p.clone();
-                            let p_lbl = if p == "video_stream" { "استریم ویدیویی" } else { "VNC فریمی" };
+                            let p_lbl = if p == "video_stream" { "رله امن (استریم)" } else { "رله امن (VNC)" };
                             let mut st = state.lock().unwrap();
                             st.share_status = format!("{p_lbl} • {w}×{h} • {kb} KB • {q}");
                         }
@@ -705,6 +795,7 @@ fn main() {
         last_error: String::new(),
         pending_sessions: Vec::new(),
         active_share: None,
+        active_viewer: None,
         share_status: String::new(),
         auth_token: None,
         auth_public_id: None,
@@ -769,6 +860,11 @@ fn status_json(state: &Arc<Mutex<ClientState>>) -> Json {
     o.set("pending_sessions", Json::Array(st.pending_sessions.clone()));
     o.set("sharing", Json::from(st.active_share.is_some()));
     o.set("share_status", Json::from(st.share_status.clone()));
+    if let Some(ref ash) = st.active_share {
+        if let Some(ref ps) = ash.p2p {
+            o.set("share_p2p", ps.status_json());
+        }
+    }
     o.set("version", Json::from(env!("CARGO_PKG_VERSION")));
     o
 }
@@ -1065,9 +1161,209 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
             }
         }
         ("POST", "/local/session-input") => {
-            proxy_pass(&state, "POST", "/api/v1/sessions/input", None, Some(req.body_str()))
+            // Fast path: send input straight over direct encrypted P2P UDP if connected!
+            let sent_p2p = json::parse(req.body_str())
+                .ok()
+                .and_then(|b| {
+                    let sid = b.get_str("session_id")?.to_owned();
+                    let evs = b.get("events")?.to_json_string();
+                    let viewer_p2p = state
+                        .lock()
+                        .unwrap()
+                        .active_viewer
+                        .as_ref()
+                        .filter(|v| v.session_id == sid)
+                        .map(|v| Arc::clone(&v.p2p));
+                    viewer_p2p.map(|p| p.send_input_events(&evs))
+                })
+                .unwrap_or(false);
+            if sent_p2p {
+                HttpResponse::no_content()
+            } else {
+                proxy_pass(&state, "POST", "/api/v1/sessions/input", None, Some(req.body_str()))
+            }
         }
+        ("POST", "/local/session-p2p-start") => match json::parse(req.body_str()) {
+            Ok(b) => {
+                let sid = b.get_str("session_id").unwrap_or("").trim().to_owned();
+                let tok = b.get_str("token").unwrap_or("").trim().to_owned();
+                if sid.is_empty() || tok.is_empty() {
+                    HttpResponse::error(400, "VALIDATION_ERROR", "session_id و token الزامی هستند.")
+                } else {
+                    let (server_url, insecure) = {
+                        let st = state.lock().unwrap();
+                        (st.server_url(), st.allow_insecure_tls())
+                    };
+                    let lan_ip = detect_lan_ip(&server_url);
+                    let stop = Arc::new(AtomicBool::new(false));
+                    match p2p::P2pSession::start(
+                        server_url,
+                        insecure,
+                        sid.clone(),
+                        tok,
+                        true,
+                        lan_ip,
+                        Arc::clone(&stop),
+                    ) {
+                        Ok(ps) => {
+                            let status = ps.status_json();
+                            let mut st = state.lock().unwrap();
+                            if let Some(prev) = st.active_viewer.take() {
+                                prev.stop.store(true, Ordering::Relaxed);
+                            }
+                            st.active_viewer = Some(ActiveViewer {
+                                session_id: sid,
+                                stop,
+                                p2p: ps,
+                            });
+                            HttpResponse::json(200, &status)
+                        }
+                        Err(e) => HttpResponse::error(500, "P2P_INIT_FAILED", &e),
+                    }
+                }
+            }
+            Err(_) => HttpResponse::error(400, "INVALID_JSON", "JSON نامعتبر است."),
+        },
+        ("GET", "/local/session-p2p-status") => {
+            let sid = req.query_param("session_id").unwrap_or("");
+            let p2p_opt = state
+                .lock()
+                .unwrap()
+                .active_viewer
+                .as_ref()
+                .filter(|v| v.session_id == sid)
+                .map(|v| Arc::clone(&v.p2p));
+            match p2p_opt {
+                Some(p) => HttpResponse::json(200, &p.status_json()),
+                None => {
+                    let mut o = Json::obj();
+                    o.set("mode", Json::from("p2p_probing"));
+                    o.set("connected", Json::from(false));
+                    o.set("rtt_ms", Json::from(0u32));
+                    HttpResponse::json(200, &o)
+                }
+            }
+        }
+        ("GET", "/local/session-p2p-frame") => {
+            let sid = req.query_param("session_id").unwrap_or("");
+            let after_seq: u64 = req
+                .query_param("after_seq")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let p2p_opt = state
+                .lock()
+                .unwrap()
+                .active_viewer
+                .as_ref()
+                .filter(|v| v.session_id == sid)
+                .map(|v| Arc::clone(&v.p2p));
+            if let Some(p) = p2p_opt {
+                if let Some((seq, w, h, bytes)) = p.latest_frame_after(after_seq) {
+                    let mut out = HttpResponse::new(200, "OK", "image/jpeg", bytes);
+                    out.headers.push(("X-NR-Frame-Seq".to_owned(), seq.to_string()));
+                    out.headers.push(("X-NR-Width".to_owned(), w.to_string()));
+                    out.headers.push(("X-NR-Height".to_owned(), h.to_string()));
+                    out.headers.push(("X-NR-Mode".to_owned(), p.mode_string()));
+                    out.headers.push(("X-NR-RTT".to_owned(), p.rtt_ms().to_string()));
+                    out.headers.push(("Cache-Control".to_owned(), "no-store".to_owned()));
+                    out
+                } else {
+                    let mut out = HttpResponse::no_content();
+                    out.headers.push(("X-NR-Connected".to_owned(), if p.is_direct_connected() { "1" } else { "0" }.to_owned()));
+                    out.headers.push(("X-NR-Mode".to_owned(), p.mode_string()));
+                    out
+                }
+            } else {
+                HttpResponse::no_content()
+            }
+        }
+        ("POST", "/local/rdp-tunnel-start") => match json::parse(req.body_str()) {
+            Ok(b) => {
+                let sid = b.get_str("session_id").unwrap_or("").trim().to_owned();
+                let tok = b.get_str("token").unwrap_or("").trim().to_owned();
+                let port: u16 = b
+                    .get_str("port")
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| b.get_u32("port").map(|v| v as u16))
+                    .unwrap_or(3390);
+                let launch = b.get_bool("launch").unwrap_or(true);
+                let (server_url, insecure) = {
+                    let st = state.lock().unwrap();
+                    (st.server_url(), st.allow_insecure_tls())
+                };
+                let p2p_opt = state
+                    .lock()
+                    .unwrap()
+                    .active_viewer
+                    .as_ref()
+                    .filter(|v| v.session_id == sid)
+                    .map(|v| Arc::clone(&v.p2p));
+                let p2p_session = match p2p_opt {
+                    Some(p) => Ok(p),
+                    None => {
+                        let lan_ip = detect_lan_ip(&server_url);
+                        let stop = Arc::new(AtomicBool::new(false));
+                        p2p::P2pSession::start(
+                            server_url.clone(),
+                            insecure,
+                            sid.clone(),
+                            tok.clone(),
+                            true,
+                            lan_ip,
+                            Arc::clone(&stop),
+                        )
+                        .map(|ps| {
+                            let mut st = state.lock().unwrap();
+                            st.active_viewer = Some(ActiveViewer {
+                                session_id: sid.clone(),
+                                stop,
+                                p2p: Arc::clone(&ps),
+                            });
+                            ps
+                        })
+                    }
+                };
+                match p2p_session.and_then(|ps| {
+                    ps.start_rdp_viewer(server_url, insecure, sid, tok, port)
+                }) {
+                    Ok(actual_port) => {
+                        let target = format!("127.0.0.1:{actual_port}");
+                        let mut launched = false;
+                        #[cfg(windows)]
+                        if launch {
+                            launched = Command::new("mstsc.exe")
+                                .arg(format!("/v:{target}"))
+                                .spawn()
+                                .is_ok();
+                        }
+                        #[cfg(not(windows))]
+                        let _ = launch;
+                        let mut o = Json::obj();
+                        o.set("port", Json::from(actual_port as u32));
+                        o.set("target", Json::from(target));
+                        o.set("launched", Json::from(launched));
+                        HttpResponse::json(200, &o)
+                    }
+                    Err(e) => HttpResponse::error(500, "RDP_TUNNEL_FAILED", &e),
+                }
+            }
+            Err(_) => HttpResponse::error(400, "INVALID_JSON", "JSON نامعتبر است."),
+        },
         ("POST", "/local/session-end") => {
+            if let Ok(b) = json::parse(req.body_str()) {
+                let sid = b.get_str("session_id").unwrap_or("");
+                let mut st = state.lock().unwrap();
+                if st
+                    .active_viewer
+                    .as_ref()
+                    .map(|v| v.session_id == sid)
+                    .unwrap_or(false)
+                {
+                    if let Some(prev) = st.active_viewer.take() {
+                        prev.stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             proxy_pass(&state, "POST", "/api/v1/sessions/end", None, Some(req.body_str()))
         }
         ("POST", "/local/rdp-launch") => match json::parse(req.body_str()) {
@@ -1288,6 +1584,7 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
     <div class="row">
       <strong id="viewerTitle">نشست ریموت</strong>
       <span id="viewerStatus" class="warn">در انتظار تأیید دستگاه مقصد...</span>
+      <span id="viewerP2pBadge" class="warn" style="font-size:12px;border:1px solid #334155;padding:3px 8px;border-radius:999px">در حال مذاکره P2P...</span>
       <span id="viewerStats" class="muted" style="direction:ltr;font-size:12px"></span>
     </div>
     <div class="row">
@@ -1309,19 +1606,26 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
   </div>
   <div id="viewerStage" tabindex="0">
     <img id="remoteScreen" class="hidden" draggable="false" alt="Remote Screen" />
-    <div id="rdpPanel" class="card hidden" style="max-width:460px;text-align:center">
-      <h3 style="margin-top:0">اتصال از طریق پروتکل RDP ویندوز</h3>
-      <p class="muted">برای اتصال بومی با کیفیت کامل ویندوز، روی دکمه زیر کلیک کنید (لازم است Remote Desktop روی سیستم مقصد فعال و پورت 3389 در دسترس باشد).</p>
+    <div id="rdpPanel" class="card hidden" style="max-width:520px;text-align:center">
+      <h3 style="margin-top:0">اتصال از طریق پروتکل RDP (تونل رمزنگاری‌شده NAT/P2P)</h3>
+      <p class="muted">نیازی به IP ولید اختصاصی یا Port Forwarding نیست! این برنامه یک تونل رمزنگاری‌شده (ChaCha20-Poly1305) روی پورت لوکال می‌سازد و <code>mstsc.exe</code> را مستقیم به Remote Desktop مقصد (پورت 3389 لوکال طرف مقابل) وصل می‌کند.</p>
       <div class="row" style="justify-content:center;margin:12px 0">
-        <input id="rdpHost" placeholder="IP دستگاه مقصد (نه 127.0.0.1)" style="direction:ltr;min-width:210px" />
-        <input id="rdpPort" value="3390" style="direction:ltr;width:85px" title="برای پروکسی محلی 3390 و برای IP شبکه مقصد 3389" />
-      </div>
-      <div class="muted" style="font-size:12px;margin-bottom:8px">برای IP شبکه مقصد از پورت <code>3389</code> و برای تانل/پروکسی لوکال از پورت غیرپیش‌فرض مثل <code>3390</code> استفاده کنید تا به خودتان وصل نشود.</div>
-      <div class="row" style="justify-content:center">
-        <button class="ok" onclick="launchRdp()">اجرای Remote Desktop ویندوز (mstsc.exe)</button>
-        <button class="sec" onclick="changeViewerProtocol('video_stream')">بازگشت به استریم ویدیویی</button>
+        <label class="muted">پورت لوکال پروکسی:</label>
+        <input id="rdpTunnelPort" value="3390" style="direction:ltr;width:90px" />
+        <button class="ok" onclick="startRdpTunnel()">شروع تونل RDP و اجرای mstsc.exe</button>
       </div>
       <div id="rdpOut" class="muted" style="margin-top:10px;font-size:13px"></div>
+      <details style="margin-top:14px;text-align:right">
+        <summary class="muted" style="cursor:pointer">اتصال مستقیم دستی با IP (فقط شبکه داخلی/پیشرفته)</summary>
+        <div class="row" style="justify-content:center;margin-top:8px">
+          <input id="rdpHost" placeholder="IP مستقیم مقصد" style="direction:ltr;min-width:190px" />
+          <input id="rdpPort" value="3389" style="direction:ltr;width:80px" />
+          <button class="sec" onclick="launchRdp()">اجرای مستقیم</button>
+        </div>
+      </details>
+      <div class="row" style="justify-content:center;margin-top:12px">
+        <button class="sec" onclick="changeViewerProtocol('video_stream')">بازگشت به استریم ویدیویی</button>
+      </div>
     </div>
     <div id="viewerWait" class="muted" style="font-size:18px">در انتظار تأیید طرف مقابل برای اشتراک صفحه...</div>
   </div>
@@ -1459,9 +1763,50 @@ function connectUserDirect(pid) {{
 }}
 let STREAM_ACTIVE = false;
 let STATUS_TIMER = null;
+let P2P_TIMER = null;
+let P2P_DIRECT = false;
+let P2P_FRAME_SEQ = 0;
+function renderP2pBadge(d) {{
+  const b = document.getElementById('viewerP2pBadge');
+  if (!b) return;
+  const mode = d.mode || 'p2p_probing';
+  const rtt = d.rtt_ms || 0;
+  P2P_DIRECT = !!d.connected;
+  if (mode === 'direct_lan') {{
+    b.className = 'ok';
+    b.textContent = '🟢 P2P مستقیم (LAN)' + (rtt ? ' • ' + rtt + 'ms' : '');
+  }} else if (mode === 'direct_udp') {{
+    b.className = 'ok';
+    b.textContent = '🟢 P2P مستقیم (NAT)' + (rtt ? ' • ' + rtt + 'ms' : '');
+  }} else if (mode === 'relay_fallback') {{
+    b.className = 'warn';
+    b.textContent = '🟡 رله امن (NAT متقارن / Fallback)';
+  }} else {{
+    b.className = 'warn';
+    b.textContent = 'در حال مذاکره P2P...';
+  }}
+  if (VIEW_SESSION && VIEW_SESSION.proto === 'rdp' && d.rdp_local_port > 0) {{
+    const kbTx = Math.round((d.rdp_bytes_tx || 0) / 1024);
+    const kbRx = Math.round((d.rdp_bytes_rx || 0) / 1024);
+    const out = document.getElementById('rdpOut');
+    if (out) {{
+      out.className = 'ok';
+      out.textContent = (d.rdp_status || ('تونل روی 127.0.0.1:' + d.rdp_local_port)) + ' • ↑' + kbTx + 'KB ↓' + kbRx + 'KB';
+    }}
+  }}
+}}
+async function pollP2pStatus() {{
+  if (!VIEW_SESSION) return;
+  try {{
+    const r = await fetch('/local/session-p2p-status?session_id=' + encodeURIComponent(VIEW_SESSION.sid), {{cache:'no-store'}});
+    if (r.ok) renderP2pBadge(await r.json());
+  }} catch {{}}
+}}
 function openViewer(sid, tok, targetPid, proto) {{
   VIEW_SESSION = {{ sid, tok, targetPid, proto: proto || 'video_stream' }};
   FRAME_SEQ = 0;
+  P2P_FRAME_SEQ = 0;
+  P2P_DIRECT = false;
   INPUT_BUF = [];
   window.__fpsCount = 0;
   window.__fpsTs = Date.now();
@@ -1471,12 +1816,17 @@ function openViewer(sid, tok, targetPid, proto) {{
   document.getElementById('viewerTitle').textContent = 'اتصال به ' + fmtId(targetPid);
   document.getElementById('viewerStatus').className = 'warn';
   document.getElementById('viewerStatus').textContent = 'در انتظار تأیید دستگاه مقصد...';
-  document.getElementById('viewerStats').textContent = VIEW_SESSION.proto === 'video_stream' ? 'video_stream' : 'vnc_frame';
+  document.getElementById('viewerP2pBadge').className = 'warn';
+  document.getElementById('viewerP2pBadge').textContent = 'در حال مذاکره P2P...';
+  document.getElementById('viewerStats').textContent = VIEW_SESSION.proto === 'video_stream' ? 'video_stream' : VIEW_SESSION.proto;
   document.getElementById('remoteScreen').classList.add('hidden');
   document.getElementById('viewerWait').classList.remove('hidden');
   document.getElementById('viewerWait').textContent = 'در انتظار تأیید طرف مقابل برای اشتراک صفحه...';
   document.getElementById('viewerModal').classList.remove('hidden');
   applyZoom();
+  fetch('/local/session-p2p-start', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{session_id: sid, token: tok}})}}).catch(()=>{{}});
+  if (P2P_TIMER) clearInterval(P2P_TIMER);
+  P2P_TIMER = setInterval(pollP2pStatus, 1000);
   activateViewerTransport();
 }}
 function activateViewerTransport() {{
@@ -1490,26 +1840,61 @@ function activateViewerTransport() {{
     document.getElementById('viewerWait').classList.add('hidden');
     document.getElementById('rdpPanel').classList.remove('hidden');
     document.getElementById('viewerStatus').className = 'ok';
-    document.getElementById('viewerStatus').textContent = 'حالت RDP آماده';
-    fetch('/local/session-status?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok), {{cache:'no-store'}})
-      .then(r => r.json()).then(d => {{
-        const ip = (d.target_ip || '').trim();
-        if (ip && ip !== '127.0.0.1' && ip !== '::1' && !ip.startsWith('127.')) {{
-          document.getElementById('rdpHost').value = ip;
-          document.getElementById('rdpPort').value = '3389';
-          document.getElementById('rdpOut').textContent = 'IP واقعی مقصد تشخیص داده شد: ' + ip + ':3389';
-        }} else {{
-          document.getElementById('rdpHost').value = '';
-          document.getElementById('rdpPort').value = '3390';
-          document.getElementById('rdpOut').className = 'warn';
-          document.getElementById('rdpOut').textContent = 'IP مقصد 127.0.0.1 (لوکال) است؛ IP شبکه مقصد را با پورت 3389 یا آدرس پروکسی با پورت 3390 وارد کنید.';
-        }}
-      }}).catch(()=>{{}});
+    document.getElementById('viewerStatus').textContent = 'حالت RDP (تونل NAT/P2P) آماده';
+    document.getElementById('rdpOut').className = 'muted';
+    document.getElementById('rdpOut').textContent = 'روی دکمه «شروع تونل RDP و اجرای mstsc.exe» کلیک کنید تا بدون نیاز به IP ولید متصل شوید.';
   }} else if (VIEW_SESSION.proto === 'video_stream') {{
     pollStreamStatus();
     STATUS_TIMER = setInterval(pollStreamStatus, 1000);
+    pollP2pFrameLoop();
   }} else {{
     pollFrameLoop();
+  }}
+}}
+async function startRdpTunnel() {{
+  const out = document.getElementById('rdpOut');
+  if (!VIEW_SESSION) return;
+  const port = parseInt(document.getElementById('rdpTunnelPort').value.trim() || '3390', 10) || 3390;
+  out.className = 'warn'; out.textContent = 'در حال ایجاد تونل رمزنگاری‌شده RDP...';
+  try {{
+    const r = await fetch('/local/rdp-tunnel-start', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok, port, launch: true
+    }})}});
+    const d = await r.json();
+    if (!r.ok) {{ out.className = 'err'; out.textContent = (d.error && d.error.message) || 'خطا در ایجاد تونل'; return; }}
+    document.getElementById('rdpTunnelPort').value = String(d.port);
+    out.className = 'ok';
+    out.textContent = 'تونل رمزنگاری‌شده روی ' + d.target + ' آماده شد' + (d.launched ? ' و mstsc.exe اجرا شد.' : ' — آدرس ' + d.target + ' را در Remote Desktop وارد کنید.');
+  }} catch (e) {{ out.className = 'err'; out.textContent = e.message; }}
+}}
+async function pollP2pFrameLoop() {{
+  if (!VIEW_SESSION || VIEW_SESSION.proto !== 'video_stream') return;
+  const activeSid = VIEW_SESSION.sid;
+  try {{
+    if (P2P_DIRECT) {{
+      const r = await fetch('/local/session-p2p-frame?session_id=' + encodeURIComponent(activeSid) + '&after_seq=' + P2P_FRAME_SEQ, {{cache:'no-store'}});
+      if (r.status === 200) {{
+        const seq = parseInt(r.headers.get('x-nr-frame-seq') || '0', 10);
+        const fw = r.headers.get('x-nr-width') || '?';
+        const fh = r.headers.get('x-nr-height') || '?';
+        const rtt = r.headers.get('x-nr-rtt') || '0';
+        if (seq > P2P_FRAME_SEQ) P2P_FRAME_SEQ = seq;
+        const blob = await r.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const img = document.getElementById('remoteScreen');
+        if (STREAM_ACTIVE) {{ STREAM_ACTIVE = false; }}
+        img.onload = () => {{ if (LAST_OBJ_URL) URL.revokeObjectURL(LAST_OBJ_URL); LAST_OBJ_URL = objUrl; }};
+        img.src = objUrl;
+        img.classList.remove('hidden');
+        document.getElementById('viewerWait').classList.add('hidden');
+        document.getElementById('viewerStatus').className = 'ok';
+        document.getElementById('viewerStatus').textContent = 'متصل (P2P مستقیم زنده)';
+        document.getElementById('viewerStats').textContent = fw + 'x' + fh + ' | ' + Math.round(blob.size/1024) + 'KB | ' + rtt + 'ms | P2P';
+      }}
+    }}
+  }} catch {{}}
+  if (VIEW_SESSION && VIEW_SESSION.sid === activeSid && VIEW_SESSION.proto === 'video_stream') {{
+    VIEW_TIMER = setTimeout(pollP2pFrameLoop, P2P_DIRECT ? 16 : 250);
   }}
 }}
 async function launchRdp() {{
@@ -1545,7 +1930,11 @@ async function pollStreamStatus() {{
       return;
     }}
     if (d.state === 'active') {{
-      vs.className = 'ok'; vs.textContent = 'متصل (استریم ویدیویی زنده)';
+      if (P2P_DIRECT) {{
+        vs.className = 'ok'; vs.textContent = 'متصل (P2P مستقیم زنده)';
+        return;
+      }}
+      vs.className = 'ok'; vs.textContent = 'متصل (استریم رله امن)';
       if (!STREAM_ACTIVE) {{
         STREAM_ACTIVE = true;
         const img = document.getElementById('remoteScreen');
@@ -1585,9 +1974,37 @@ async function pollFrameLoop() {{
   const activeSid = VIEW_SESSION.sid;
   let nextDelay = 10;
   try {{
-    const url = '/local/session-frame?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok) + '&after_seq=' + FRAME_SEQ;
+    const useP2p = P2P_DIRECT;
+    const url = useP2p
+      ? '/local/session-p2p-frame?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&after_seq=' + P2P_FRAME_SEQ
+      : '/local/session-frame?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok) + '&after_seq=' + FRAME_SEQ;
     const r = await fetch(url, {{cache:'no-store'}});
     if (!VIEW_SESSION || VIEW_SESSION.sid !== activeSid) return;
+    if (useP2p) {{
+      if (r.status === 200) {{
+        const seq = parseInt(r.headers.get('x-nr-frame-seq') || '0', 10);
+        const fw = r.headers.get('x-nr-width') || '?';
+        const fh = r.headers.get('x-nr-height') || '?';
+        const rtt = r.headers.get('x-nr-rtt') || '0';
+        if (seq > P2P_FRAME_SEQ) P2P_FRAME_SEQ = seq;
+        const blob = await r.blob();
+        document.getElementById('viewerStatus').className = 'ok';
+        document.getElementById('viewerStatus').textContent = 'متصل (P2P مستقیم VNC)';
+        document.getElementById('viewerStats').textContent = fw + 'x' + fh + ' | ' + Math.round(blob.size/1024) + 'KB | ' + rtt + 'ms | P2P';
+        const objUrl = URL.createObjectURL(blob);
+        const img = document.getElementById('remoteScreen');
+        img.onload = () => {{ if (LAST_OBJ_URL) URL.revokeObjectURL(LAST_OBJ_URL); LAST_OBJ_URL = objUrl; }};
+        img.src = objUrl;
+        img.classList.remove('hidden');
+        document.getElementById('viewerWait').classList.add('hidden');
+      }} else {{
+        nextDelay = 25;
+      }}
+      if (VIEW_SESSION && VIEW_SESSION.sid === activeSid) {{
+        VIEW_TIMER = setTimeout(pollFrameLoop, nextDelay);
+      }}
+      return;
+    }}
     const st = r.headers.get('x-nr-state') || '';
     const vs = document.getElementById('viewerStatus');
     if (r.status === 404 || st === 'ended') {{
@@ -1636,6 +2053,8 @@ async function pollFrameLoop() {{
 async function closeViewer() {{
   if (VIEW_TIMER) {{ clearTimeout(VIEW_TIMER); VIEW_TIMER = null; }}
   if (STATUS_TIMER) {{ clearInterval(STATUS_TIMER); STATUS_TIMER = null; }}
+  if (P2P_TIMER) {{ clearInterval(P2P_TIMER); P2P_TIMER = null; }}
+  P2P_DIRECT = false;
   STREAM_ACTIVE = false;
   document.getElementById('remoteScreen').src = '';
   if (VIEW_SESSION) {{

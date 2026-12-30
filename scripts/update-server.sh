@@ -215,6 +215,9 @@ update_from_git() {
   done
 
   systemctl start nr-server nr-relay
+  if command -v ufw >/dev/null 2>&1; then
+    ufw allow 21116/udp >/dev/null 2>&1 || true
+  fi
   sleep 2
   local ok=0
   for _ in 1 2 3 4 5; do

@@ -25,6 +25,13 @@ pub struct LiveSession {
     pub protocol: String, // "video_stream" | "vnc_frame" | "rdp"
     pub supporter_token: String,
     pub supportee_token: String,
+    pub p2p_key_hex: String,
+    pub supporter_candidates: Vec<String>,
+    pub supportee_candidates: Vec<String>,
+    pub supporter_mode: String,
+    pub supportee_mode: String,
+    pub supporter_rtt_ms: u32,
+    pub supportee_rtt_ms: u32,
     pub state: String, // "pending" | "active" | "rejected" | "ended"
     pub created_at: u64,
     pub updated_at: u64,
@@ -34,6 +41,8 @@ pub struct LiveSession {
     pub frame_content_type: String,
     pub frame_bytes: Vec<u8>,
     pub input_queue: VecDeque<Json>,
+    pub tunnel_to_host: VecDeque<Json>,
+    pub tunnel_to_viewer: VecDeque<Json>,
 }
 
 #[derive(Default)]

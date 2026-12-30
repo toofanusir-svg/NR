@@ -162,6 +162,7 @@ bash "$INSTALL_DIR/bin/update-server.sh" --install-updater || true
 echo "[7/7] Configuring firewall and reverse proxy (Nginx + SSL)..."
 ufw allow OpenSSH || true
 ufw allow "${RELAY_PORT}/tcp" || true
+ufw allow 21116/udp || true
 if [[ "$LOCAL_ONLY" -eq 0 ]]; then
   ufw allow 80/tcp || true
   ufw allow 443/tcp || true

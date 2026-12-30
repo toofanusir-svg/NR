@@ -130,10 +130,41 @@ fn main() {
         env!("CARGO_PKG_VERSION")
     );
 
+    // Optional built-in RFC 5389 STUN UDP listener for P2P NAT discovery / hole punching
+    let stun_bind = std::env::var("NR_STUN_BIND").unwrap_or_else(|_| "0.0.0.0:21116".to_owned());
+    thread::spawn(move || run_stun_server(&stun_bind));
+
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else { continue };
         let st = Arc::clone(&shared);
         thread::spawn(move || handle_connection(stream, st));
+    }
+}
+
+fn run_stun_server(bind: &str) {
+    let sock = match std::net::UdpSocket::bind(bind) {
+        Ok(s) => {
+            println!("[nr-server] STUN/P2P NAT discovery listening on udp://{bind}");
+            s
+        }
+        Err(e) => {
+            eprintln!("[nr-server] STUN bind {bind} skipped: {e}");
+            return;
+        }
+    };
+    let mut buf = [0u8; 512];
+    loop {
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if let Some(tx_id) = nr_core::stun::parse_binding_request(&buf[..n]) {
+                    let resp = nr_core::stun::build_binding_response(&tx_id, src);
+                    let _ = sock.send_to(&resp, src);
+                }
+            }
+            Err(_) => {
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 }
 

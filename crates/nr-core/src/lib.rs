@@ -1,6 +1,8 @@
 //! Shared domain logic, HTTP/1.1 helpers, RFC 6455 WebSocket codec, and SemVer comparison.
 
 pub mod http;
+pub mod p2p;
+pub mod stun;
 pub mod ws;
 
 use nr_proto::QualityPreset;
