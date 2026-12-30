@@ -21,6 +21,7 @@ pub struct LiveSession {
     pub target_public_id: String,
     pub from_label: String,
     pub quality: String,
+    pub protocol: String, // "vnc_frame" | "video_stream"
     pub supporter_token: String,
     pub supportee_token: String,
     pub state: String, // "pending" | "active" | "rejected" | "ended"
@@ -57,6 +58,7 @@ impl SessionHub {
                 o.set("supportee_token", Json::from(s.supportee_token.clone()));
                 o.set("from_label", Json::from(s.from_label.clone()));
                 o.set("quality", Json::from(s.quality.clone()));
+                o.set("protocol", Json::from(s.protocol.clone()));
                 o.set("created_at", Json::from(s.created_at));
                 o
             })

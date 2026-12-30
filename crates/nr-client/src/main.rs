@@ -411,12 +411,18 @@ fn start_host_share(
     session_id: String,
     supportee_token: String,
     initial_quality: String,
+    initial_protocol: String,
 ) {
     let stop = Arc::new(AtomicBool::new(false));
     let quality = Arc::new(Mutex::new(if initial_quality.is_empty() {
         "balanced".to_owned()
     } else {
         initial_quality
+    }));
+    let protocol = Arc::new(Mutex::new(if initial_protocol == "vnc_frame" {
+        "vnc_frame".to_owned()
+    } else {
+        "video_stream".to_owned()
     }));
     {
         let mut st = state.lock().unwrap();
@@ -433,12 +439,13 @@ fn start_host_share(
             .retain(|p| p.get_str("session_id") != Some(&session_id));
     }
 
-    // Input polling + live quality sync + Win32 virtual-desktop input injection thread
+    // Input polling + live quality/protocol sync + Win32 virtual-desktop input injection thread
     let in_state = Arc::clone(&state);
     let in_sid = session_id.clone();
     let in_tok = supportee_token.clone();
     let in_stop = Arc::clone(&stop);
     let in_quality = Arc::clone(&quality);
+    let in_protocol = Arc::clone(&protocol);
     thread::spawn(move || {
         while !in_stop.load(Ordering::Relaxed) {
             let (server_url, insecure) = {
@@ -461,6 +468,14 @@ fn start_host_share(
                             }
                         }
                     }
+                    if let Some(p) = j.get_str("protocol") {
+                        if matches!(p, "video_stream" | "vnc_frame") {
+                            let mut pl = in_protocol.lock().unwrap();
+                            if *pl != p {
+                                *pl = p.to_owned();
+                            }
+                        }
+                    }
                     if let Some(events) = j.get("events").and_then(Json::as_array) {
                         for ev in events {
                             desktop::inject_input_event(ev);
@@ -475,21 +490,23 @@ fn start_host_share(
         }
     });
 
-    // Screen capture (DPI-aware full virtual desktop, GDI+ JPEG quality) + delta-skip upload thread
+    // Screen capture (DPI-aware full virtual desktop, GDI+ JPEG quality) + protocol-aware upload thread
     thread::spawn(move || {
         let mut last_hash: u64 = 0;
         let mut last_quality = String::new();
+        let mut last_protocol = String::new();
         while !stop.load(Ordering::Relaxed) {
             let (server_url, insecure) = {
                 let st = state.lock().unwrap();
                 (st.server_url(), st.allow_insecure_tls())
             };
             let q = quality.lock().unwrap().clone();
-            let prof = desktop::profile_for(&q);
+            let p = protocol.lock().unwrap().clone();
+            let prof = desktop::profile_for(&q, &p);
             match desktop::capture_screen_jpeg(prof.max_width, prof.jpeg_quality) {
                 Ok((w, h, jpeg)) => {
                     let hval = quick_frame_hash(&jpeg);
-                    if hval == last_hash && q == last_quality {
+                    if hval == last_hash && q == last_quality && p == last_protocol {
                         thread::sleep(Duration::from_millis(prof.capture_delay_ms));
                         continue;
                     }
@@ -501,8 +518,10 @@ fn start_host_share(
                         Ok((204, _)) | Ok((200, _)) => {
                             last_hash = hval;
                             last_quality = q.clone();
+                            last_protocol = p.clone();
+                            let p_lbl = if p == "video_stream" { "استریم ویدیویی" } else { "VNC فریمی" };
                             let mut st = state.lock().unwrap();
-                            st.share_status = format!("اشتراک زنده ({w}×{h} • {kb} KB • {q})");
+                            st.share_status = format!("{p_lbl} • {w}×{h} • {kb} KB • {q}");
                         }
                         Ok((404, _)) | Ok((409, _)) | Ok((403, _)) => {
                             stop.store(true, Ordering::Relaxed);
@@ -766,16 +785,24 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                 );
                 if resp.status == 200 {
                     if accept && !sid.is_empty() && !tok.is_empty() {
-                        let initial_q = state
-                            .lock()
-                            .unwrap()
-                            .pending_sessions
-                            .iter()
-                            .find(|p| p.get_str("session_id") == Some(&sid))
-                            .and_then(|p| p.get_str("quality"))
-                            .unwrap_or("balanced")
-                            .to_owned();
-                        start_host_share(Arc::clone(&state), sid, tok, initial_q);
+                        let (initial_q, initial_p) = {
+                            let st = state.lock().unwrap();
+                            let p_opt = st
+                                .pending_sessions
+                                .iter()
+                                .find(|p| p.get_str("session_id") == Some(&sid));
+                            (
+                                p_opt
+                                    .and_then(|p| p.get_str("quality"))
+                                    .unwrap_or("balanced")
+                                    .to_owned(),
+                                p_opt
+                                    .and_then(|p| p.get_str("protocol"))
+                                    .unwrap_or("video_stream")
+                                    .to_owned(),
+                            )
+                        };
+                        start_host_share(Arc::clone(&state), sid, tok, initial_q, initial_p);
                     } else {
                         let mut st = state.lock().unwrap();
                         st.pending_sessions
@@ -792,6 +819,60 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
         }
         ("POST", "/local/session-quality") => {
             proxy_pass(&state, "POST", "/api/v1/sessions/quality", None, Some(req.body_str()))
+        }
+        ("POST", "/local/session-protocol") => {
+            proxy_pass(&state, "POST", "/api/v1/sessions/protocol", None, Some(req.body_str()))
+        }
+        ("GET", "/local/session-status") => {
+            let sid = req.query_param("session_id").unwrap_or("");
+            let tok = req.query_param("token").unwrap_or("");
+            let api_path = format!("/api/v1/sessions/status?session_id={sid}&token={tok}");
+            proxy_pass(&state, "GET", &api_path, None, None)
+        }
+        ("GET", "/local/session-stream") => {
+            // Direct unbuffered MJPEG stream relay from central server to Edge/Chrome <img>
+            use std::io::Read;
+            let sid = req.query_param("session_id").unwrap_or("");
+            let tok = req.query_param("token").unwrap_or("");
+            let (server_url, insecure) = {
+                let st = state.lock().unwrap();
+                (st.server_url(), st.allow_insecure_tls())
+            };
+            let url = format!("{server_url}/api/v1/sessions/stream?session_id={sid}&token={tok}");
+            let mut cmd = Command::new("curl");
+            apply_no_window(&mut cmd);
+            cmd.args(["-sS", "-N", "--no-buffer"]);
+            if insecure {
+                cmd.arg("-k");
+            }
+            cmd.arg(&url).stdout(Stdio::piped()).stderr(Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut stdout) = child.stdout.take() {
+                    let hdr = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: multipart/x-mixed-replace; boundary=nrframe\r\n",
+                        "Cache-Control: no-store, no-cache, must-revalidate\r\n",
+                        "Pragma: no-cache\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    if stream.write_all(hdr.as_bytes()).is_ok() && stream.flush().is_ok() {
+                        let mut buf = [0u8; 16 * 1024];
+                        loop {
+                            match stdout.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if stream.write_all(&buf[..n]).is_err() || stream.flush().is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return;
         }
         ("GET", "/local/session-frame") => {
             let sid = req.query_param("session_id").unwrap_or("");
@@ -875,11 +956,24 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
     } else {
         "NR User Client — نرم‌افزار کاربر"
     };
-    let admin_block = if mode == "admin" {
-        r#"<div class="card"><h3>ابزارهای مدیریتی (Admin Mode)</h3><p class="muted">مشاهده کاربران زنده، دستگاه‌های مهمان و اتصال مستقیم به دستگاه‌ها.</p><button onclick="loadUsers()">بارگذاری لیست کاربران</button><div id="adminUsers" style="margin-top:10px"></div></div>"#
-    } else {
-        ""
-    };
+    let admin_hidden = if mode == "admin" { "" } else { " hidden" };
+    let admin_block = format!(
+        r#"<div id="adminPanel" class="card{admin_hidden}">
+  <div class="row" style="justify-content:space-between">
+    <div>
+      <h3 style="margin:0">کاربران من (اتصال با یک کلیک)</h3>
+      <div class="muted">لیست کاربران مربوط به همین مدیر با به‌روزرسانی خودکار</div>
+    </div>
+    <div class="row">
+      <span id="adminUsersBadge" class="warn">آنلاین: 0 / کل: 0</span>
+      <button class="sec" onclick="setAdminFilter('all')">همه</button>
+      <button class="sec" onclick="setAdminFilter('live')">فقط آنلاین</button>
+      <button class="sec" onclick="loadUsers()">تازه‌سازی</button>
+    </div>
+  </div>
+  <div id="adminUsers" style="margin-top:12px" class="muted">برای مشاهده لیست کاربران، با حساب مدیر وارد شوید.</div>
+</div>"#
+    );
     format!(
         r##"<!doctype html>
 <html lang="fa" dir="rtl">
@@ -955,9 +1049,13 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
     <h3>اتصال به دستگاه مقصد</h3>
     <div class="row">
       <input id="peerId" placeholder="شناسه ۱۲ رقمی مقصد" maxlength="12" style="direction:ltr" />
+      <select id="protocol" title="پروتکل انتقال تصویر">
+        <option value="video_stream">استریم ویدیویی (MJPEG Live)</option>
+        <option value="vnc_frame">فریمی (VNC Snapshot)</option>
+      </select>
       <select id="quality">
         <option value="balanced">متعادل (Balanced)</option>
-        <option value="speed_priority">اولویت سرعت</option>
+        <option value="speed_priority">اولویت سرعت (۱ مگابیت)</option>
         <option value="quality_priority">اولویت کیفیت</option>
       </select>
       <select id="zoom" onchange="applyZoom()"><option>Fit</option><option>25%</option><option>50%</option><option>75%</option><option>100%</option><option>125%</option><option>150%</option><option>200%</option></select>
@@ -996,6 +1094,10 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
       <span id="viewerStats" class="muted" style="direction:ltr;font-size:12px"></span>
     </div>
     <div class="row">
+      <select id="viewerProtocol" onchange="changeViewerProtocol(this.value)">
+        <option value="video_stream">استریم ویدیویی</option>
+        <option value="vnc_frame">فریمی (VNC)</option>
+      </select>
       <select id="viewerQuality" onchange="changeViewerQuality(this.value)">
         <option value="speed_priority">اولویت سرعت (۱ مگابیت)</option>
         <option value="balanced">متعادل (Balanced)</option>
@@ -1121,37 +1223,108 @@ function applyZoom() {{
 async function connectPeer() {{
   const headers = {{'Content-Type':'application/json'}};
   if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  const proto = document.getElementById('protocol').value;
   connOut.className = 'muted'; connOut.textContent = 'در حال برقراری درخواست نشست...';
   try {{
-    const r = await fetch('/local/session-request', {{method:'POST', headers, body:JSON.stringify({{target_public_id:peerId.value, quality:quality.value}})}});
+    const r = await fetch('/local/session-request', {{method:'POST', headers, body:JSON.stringify({{
+      target_public_id: peerId.value.trim(),
+      quality: quality.value,
+      protocol: proto
+    }})}});
     const d = await r.json();
     if (!r.ok) {{ connOut.className = 'err'; connOut.textContent = (d.error && d.error.message) || 'خطا'; return; }}
     connOut.className = 'ok';
-    connOut.textContent = 'تیکت امن نشست صادر شد | Session: ' + d.session_id.slice(0,12);
-    openViewer(d.session_id, d.supporter_token, d.target_public_id);
+    connOut.textContent = 'تیکت امن نشست صادر شد | Session: ' + d.session_id.slice(0,12) + ' | پروتکل: ' + (d.protocol || proto);
+    openViewer(d.session_id, d.supporter_token, d.target_public_id, d.protocol || proto);
   }} catch (e) {{
     connOut.className = 'err'; connOut.textContent = e.message;
   }}
 }}
-function openViewer(sid, tok, targetPid) {{
-  VIEW_SESSION = {{ sid, tok, targetPid }};
+function connectUserDirect(pid) {{
+  if (!pid) return;
+  document.getElementById('peerId').value = pid;
+  connectPeer();
+}}
+let STREAM_ACTIVE = false;
+let STATUS_TIMER = null;
+function openViewer(sid, tok, targetPid, proto) {{
+  VIEW_SESSION = {{ sid, tok, targetPid, proto: proto || 'video_stream' }};
   FRAME_SEQ = 0;
   INPUT_BUF = [];
   window.__fpsCount = 0;
   window.__fpsTs = Date.now();
   window.__lastFps = 0;
   document.getElementById('viewerQuality').value = document.getElementById('quality').value;
+  document.getElementById('viewerProtocol').value = VIEW_SESSION.proto;
   document.getElementById('viewerTitle').textContent = 'اتصال به ' + fmtId(targetPid);
   document.getElementById('viewerStatus').className = 'warn';
   document.getElementById('viewerStatus').textContent = 'در انتظار تأیید دستگاه مقصد...';
-  document.getElementById('viewerStats').textContent = '';
+  document.getElementById('viewerStats').textContent = VIEW_SESSION.proto === 'video_stream' ? 'video_stream' : 'vnc_frame';
   document.getElementById('remoteScreen').classList.add('hidden');
   document.getElementById('viewerWait').classList.remove('hidden');
   document.getElementById('viewerWait').textContent = 'در انتظار تأیید طرف مقابل برای اشتراک صفحه...';
   document.getElementById('viewerModal').classList.remove('hidden');
   applyZoom();
+  activateViewerTransport();
+}}
+function activateViewerTransport() {{
   if (VIEW_TIMER) {{ clearTimeout(VIEW_TIMER); VIEW_TIMER = null; }}
-  pollFrameLoop();
+  if (STATUS_TIMER) {{ clearInterval(STATUS_TIMER); STATUS_TIMER = null; }}
+  STREAM_ACTIVE = false;
+  if (!VIEW_SESSION) return;
+  if (VIEW_SESSION.proto === 'video_stream') {{
+    pollStreamStatus();
+    STATUS_TIMER = setInterval(pollStreamStatus, 1000);
+  }} else {{
+    pollFrameLoop();
+  }}
+}}
+async function pollStreamStatus() {{
+  if (!VIEW_SESSION) return;
+  try {{
+    const url = '/local/session-status?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok);
+    const r = await fetch(url, {{cache:'no-store'}});
+    if (r.status === 404) {{
+      document.getElementById('viewerStatus').className = 'err';
+      document.getElementById('viewerStatus').textContent = 'نشست پایان یافت.';
+      if (STATUS_TIMER) {{ clearInterval(STATUS_TIMER); STATUS_TIMER = null; }}
+      return;
+    }}
+    const d = await r.json();
+    const vs = document.getElementById('viewerStatus');
+    if (d.state === 'ended' || d.state === 'rejected') {{
+      vs.className = 'err';
+      vs.textContent = d.state === 'rejected' ? 'درخواست رد شد.' : 'نشست پایان یافت.';
+      document.getElementById('viewerWait').textContent = vs.textContent;
+      if (STATUS_TIMER) {{ clearInterval(STATUS_TIMER); STATUS_TIMER = null; }}
+      return;
+    }}
+    if (d.state === 'active') {{
+      vs.className = 'ok'; vs.textContent = 'متصل (استریم ویدیویی زنده)';
+      if (!STREAM_ACTIVE) {{
+        STREAM_ACTIVE = true;
+        const img = document.getElementById('remoteScreen');
+        img.src = '/local/session-stream?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok) + '&_=' + Date.now();
+        img.classList.remove('hidden');
+        document.getElementById('viewerWait').classList.add('hidden');
+      }}
+      if (d.frame_width && d.frame_height) {{
+        document.getElementById('viewerStats').textContent = d.frame_width + 'x' + d.frame_height + ' | frame #' + (d.frame_seq||0) + ' | video_stream';
+      }}
+    }}
+  }} catch {{}}
+}}
+async function changeViewerProtocol(p) {{
+  document.getElementById('protocol').value = p;
+  if (!VIEW_SESSION) return;
+  VIEW_SESSION.proto = p;
+  document.getElementById('remoteScreen').src = '';
+  try {{
+    await fetch('/local/session-protocol', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok, protocol: p
+    }})}});
+  }} catch {{}}
+  activateViewerTransport();
 }}
 async function changeViewerQuality(q) {{
   document.getElementById('quality').value = q;
@@ -1217,6 +1390,9 @@ async function pollFrameLoop() {{
 }}
 async function closeViewer() {{
   if (VIEW_TIMER) {{ clearTimeout(VIEW_TIMER); VIEW_TIMER = null; }}
+  if (STATUS_TIMER) {{ clearInterval(STATUS_TIMER); STATUS_TIMER = null; }}
+  STREAM_ACTIVE = false;
+  document.getElementById('remoteScreen').src = '';
   if (VIEW_SESSION) {{
     await fetch('/local/session-end', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
       session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok
@@ -1283,6 +1459,34 @@ vStage.addEventListener('keyup', e => {{
   queueInput({{type:'key', vk: e.keyCode || 0, down:false}});
 }});
 
+let ADMIN_USERS_CACHE = [];
+let ADMIN_FILTER = 'all';
+let ADMIN_TIMER = null;
+function setAdminFilter(f) {{ ADMIN_FILTER = f; renderAdminUsers(); }}
+function renderAdminUsers() {{
+  const box = document.getElementById('adminUsers');
+  const badge = document.getElementById('adminUsersBadge');
+  if (!box) return;
+  const all = ADMIN_USERS_CACHE || [];
+  const liveCount = all.filter(u => u.presence === 'live').length;
+  if (badge) {{
+    badge.className = liveCount > 0 ? 'ok' : 'warn';
+    badge.textContent = 'آنلاین: ' + liveCount + ' / کل: ' + all.length;
+  }}
+  const shown = ADMIN_FILTER === 'live' ? all.filter(u => u.presence === 'live') : all;
+  if (shown.length === 0) {{
+    box.innerHTML = '<div class="muted">' + (ADMIN_FILTER === 'live' ? 'کاربر آنلاینی یافت نشد.' : 'کاربری یافت نشد.') + '</div>';
+    return;
+  }}
+  box.innerHTML = '<table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr><th style="text-align:right;padding:6px;border-bottom:1px solid #24334d">نام</th><th style="text-align:right;padding:6px;border-bottom:1px solid #24334d">ایمیل</th><th style="text-align:right;padding:6px;border-bottom:1px solid #24334d">شناسه ۱۲ رقمی</th><th style="text-align:right;padding:6px;border-bottom:1px solid #24334d">وضعیت</th><th style="text-align:right;padding:6px;border-bottom:1px solid #24334d">عملیات</th></tr></thead><tbody>' +
+    shown.map(u => '<tr>' +
+      '<td style="padding:6px;border-bottom:1px solid #24334d">' + esc(u.full_name||'—') + '</td>' +
+      '<td style="padding:6px;border-bottom:1px solid #24334d;direction:ltr;text-align:right">' + esc(u.email||'—') + '</td>' +
+      '<td style="padding:6px;border-bottom:1px solid #24334d"><code>' + esc(fmtId(u.public_id)) + '</code></td>' +
+      '<td style="padding:6px;border-bottom:1px solid #24334d"><span class="' + (u.presence==='live'?'ok':'muted') + '">' + (u.presence==='live'?'آنلاین':'آفلاین') + '</span></td>' +
+      '<td style="padding:6px;border-bottom:1px solid #24334d"><button class="' + (u.presence==='live'?'ok':'sec') + '" onclick="connectUserDirect(\'' + esc(u.public_id) + '\')">اتصال</button></td>' +
+    '</tr>').join('') + '</tbody></table>';
+}}
 async function login() {{
   authOut.className = 'muted'; authOut.textContent = 'در حال ورود...';
   try {{
@@ -1292,8 +1496,15 @@ async function login() {{
     const d = await r.json();
     if (!r.ok) {{ authOut.className = 'err'; authOut.textContent = (d.error && d.error.message) || 'خطا در ورود'; return; }}
     TOKEN = d.access_token;
+    const role = (d.account && d.account.role) || '';
     if (d.public_id) myId.textContent = fmtId(d.public_id);
     authOut.className = 'ok'; authOut.textContent = 'ورود موفق بود: ' + ((d.account && d.account.email) || email.value);
+    if (['admin','reseller','root_admin'].includes(role)) {{
+      document.getElementById('adminPanel').classList.remove('hidden');
+      loadUsers();
+      if (ADMIN_TIMER) clearInterval(ADMIN_TIMER);
+      ADMIN_TIMER = setInterval(loadUsers, 4000);
+    }}
   }} catch (e) {{ authOut.className = 'err'; authOut.textContent = e.message; }}
 }}
 async function registerAcc() {{
@@ -1323,9 +1534,13 @@ async function verifyEmailClient() {{
 }}
 async function loadUsers() {{
   if (!TOKEN) {{ document.getElementById('adminUsers').textContent = 'ابتدا با حساب مدیر وارد شوید.'; return; }}
-  const r = await fetch('/local/users', {{headers:{{'Authorization':'Bearer '+TOKEN}}}});
-  const d = await r.json();
-  document.getElementById('adminUsers').innerHTML = (d.items||[]).map(u=>'<div><code>'+esc(u.public_id)+'</code> — '+esc(u.full_name||'')+' — '+esc(u.presence)+'</div>').join('') || 'کاربری یافت نشد';
+  try {{
+    const r = await fetch('/local/users', {{cache:'no-store', headers:{{'Authorization':'Bearer '+TOKEN}}}});
+    const d = await r.json();
+    if (!r.ok) return;
+    ADMIN_USERS_CACHE = d.items || [];
+    renderAdminUsers();
+  }} catch {{}}
 }}
 async function checkUpdate() {{
   const r = await fetch('/local/check-update');

@@ -68,6 +68,7 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         ("GET", "/api/v1/sessions/status") => return handle_session_status(store, req),
         ("POST", "/api/v1/sessions/end") => return handle_session_end(store, req),
         ("POST", "/api/v1/sessions/quality") => return handle_session_quality(store, req),
+        ("POST", "/api/v1/sessions/protocol") => return handle_session_protocol(store, req),
         ("POST", "/api/v1/sessions/frame") => return handle_session_frame_upload(store, req),
         ("GET", "/api/v1/sessions/frame") => return handle_session_frame_download(store, req),
         ("POST", "/api/v1/sessions/input") => return handle_session_input_push(store, req),
@@ -2043,13 +2044,14 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
 
     let supporter_id = guest_user.get_str("public_id").unwrap_or(device_uid).to_owned();
     let quality = body.get_str("quality").unwrap_or("balanced").to_owned();
+    let protocol = normalize_protocol(body.get_str("protocol").unwrap_or("video_stream"));
     let mut rec = Json::obj();
     rec.set("id", Json::from(session_id_hex.clone()));
     rec.set("supporter_account_id", Json::from(format!("guest:{supporter_id}")));
     rec.set("supportee_public_id", Json::from(target_pid));
     rec.set("admin_id", Json::from(target_user.get_str("admin_id").unwrap_or("root")));
     rec.set("reseller_id", Json::from(target_user.get_str("reseller_id").unwrap_or("root")));
-    rec.set("transport_mode", Json::from("p2p_or_relay"));
+    rec.set("transport_mode", Json::from(protocol.as_str()));
     rec.set("relay_id", Json::from(relay_id.clone()));
     rec.set("result", Json::from("pending"));
     rec.set("started_at", Json::from(now));
@@ -2065,6 +2067,7 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
         target_pid,
         &format!("مهمان ({supporter_id})"),
         &quality,
+        &protocol,
         now,
     );
 
@@ -2082,6 +2085,7 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
     out.set("supporter_token", Json::from(supporter_token));
     out.set("supportee_token_issued", Json::from(!supportee_token.is_empty()));
     out.set("state", Json::from("pending"));
+    out.set("protocol", Json::from(protocol));
     out.set("target_public_id", Json::from(target_pid));
     HttpResponse::json(201, &out)
 }
@@ -2096,6 +2100,7 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
         return HttpResponse::error(400, "INVALID_PUBLIC_ID", "شناسه مقصد باید دقیقاً ۱۲ رقم باشد.");
     }
     let quality = body.get_str("quality").unwrap_or("balanced").to_owned();
+    let protocol = normalize_protocol(body.get_str("protocol").unwrap_or("video_stream"));
     let mut s = store.lock().unwrap();
     let target_user = match s.array("users").iter().find(|u| u.get_str("public_id") == Some(target_pid)) {
         Some(u) => u.clone(),
@@ -2124,7 +2129,7 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
     rec.set("supportee_public_id", Json::from(target_pid));
     rec.set("admin_id", Json::from(target_user.get_str("admin_id").unwrap_or("")));
     rec.set("reseller_id", Json::from(target_user.get_str("reseller_id").unwrap_or("")));
-    rec.set("transport_mode", Json::from("p2p_or_relay"));
+    rec.set("transport_mode", Json::from(protocol.as_str()));
     rec.set("relay_id", Json::from(relay_id.clone()));
     rec.set("result", Json::from("pending"));
     rec.set("started_at", Json::from(now));
@@ -2140,6 +2145,7 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
         target_pid,
         &from_label,
         &quality,
+        &protocol,
         now,
     );
 
@@ -2156,8 +2162,16 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
     out.set("session_id", Json::from(session_id_hex));
     out.set("supporter_token", Json::from(supporter_token));
     out.set("state", Json::from("pending"));
+    out.set("protocol", Json::from(protocol));
     out.set("target_public_id", Json::from(target_pid));
     HttpResponse::json(201, &out)
+}
+
+fn normalize_protocol(raw: &str) -> String {
+    match raw.trim() {
+        "vnc_frame" => "vnc_frame".to_owned(),
+        _ => "video_stream".to_owned(),
+    }
 }
 
 fn register_live_session(
@@ -2166,6 +2180,7 @@ fn register_live_session(
     target_public_id: &str,
     from_label: &str,
     quality: &str,
+    protocol: &str,
     now: u64,
 ) -> (String, String) {
     let sup_tok = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![2u8; 16]));
@@ -2179,6 +2194,7 @@ fn register_live_session(
             target_public_id: target_public_id.to_owned(),
             from_label: from_label.to_owned(),
             quality: quality.to_owned(),
+            protocol: normalize_protocol(protocol),
             supporter_token: sup_tok.clone(),
             supportee_token: see_tok.clone(),
             state: "pending".to_owned(),
@@ -2346,6 +2362,36 @@ fn handle_session_quality(store: &SharedStore, req: &HttpRequest) -> HttpRespons
     HttpResponse::json(200, &out)
 }
 
+fn handle_session_protocol(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let sid = body.get_str("session_id").unwrap_or("").trim();
+    let token = body.get_str("token").unwrap_or("").trim();
+    let protocol = body.get_str("protocol").unwrap_or("").trim();
+    if !matches!(protocol, "vnc_frame" | "video_stream") {
+        return HttpResponse::error(400, "INVALID_PROTOCOL", "پروتکل نامعتبر است (video_stream یا vnc_frame).");
+    }
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    {
+        let mut h = hub.lock().unwrap();
+        let Some(sess) = h.sessions.get_mut(sid) else {
+            return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+        };
+        if !nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes()) {
+            return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+        }
+        sess.protocol = protocol.to_owned();
+        sess.updated_at = now;
+    }
+    let mut out = Json::obj();
+    out.set("session_id", Json::from(sid));
+    out.set("protocol", Json::from(protocol));
+    HttpResponse::json(200, &out)
+}
+
 fn handle_session_frame_download(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
     let sid = req.query_param("session_id").unwrap_or("");
     let token = req.query_param("token").unwrap_or("");
@@ -2435,7 +2481,7 @@ fn handle_session_input_pop(store: &SharedStore, req: &HttpRequest) -> HttpRespo
     let token = req.query_param("token").unwrap_or("");
     let now = now_unix_secs();
     let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
-    let (state, quality, events) = {
+    let (state, quality, protocol, events) = {
         let mut h = hub.lock().unwrap();
         let Some(sess) = h.sessions.get_mut(sid) else {
             return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
@@ -2445,11 +2491,12 @@ fn handle_session_input_pop(store: &SharedStore, req: &HttpRequest) -> HttpRespo
         }
         sess.updated_at = now;
         let drained: Vec<Json> = sess.input_queue.drain(..).collect();
-        (sess.state.clone(), sess.quality.clone(), drained)
+        (sess.state.clone(), sess.quality.clone(), sess.protocol.clone(), drained)
     };
     let mut out = Json::obj();
     out.set("state", Json::from(state));
     out.set("quality", Json::from(quality));
+    out.set("protocol", Json::from(protocol));
     out.set("events", Json::Array(events));
     HttpResponse::json(200, &out)
 }
@@ -4241,10 +4288,14 @@ mod tests {
         dl_frame.query.insert("after_seq".to_owned(), "1".to_owned());
         assert_eq!(handle_session_frame_download(&store, &dl_frame).status, 204);
 
-        // Input push & pop + live quality switching
+        // Input push & pop + live quality & protocol switching
         let q_body = format!(r#"{{"session_id":"{sid}","token":"{sup_tok}","quality":"speed_priority"}}"#);
         let q_resp = parse_resp(&handle_session_quality(&store, &json_req("POST", "/api/v1/sessions/quality", &q_body)));
         assert_eq!(q_resp.get_str("quality"), Some("speed_priority"));
+
+        let p_body = format!(r#"{{"session_id":"{sid}","token":"{sup_tok}","protocol":"video_stream"}}"#);
+        let p_resp = parse_resp(&handle_session_protocol(&store, &json_req("POST", "/api/v1/sessions/protocol", &p_body)));
+        assert_eq!(p_resp.get_str("protocol"), Some("video_stream"));
 
         let in_body = format!(
             r#"{{"session_id":"{sid}","token":"{sup_tok}","events":[{{"type":"move","x":0.5,"y":0.5}}]}}"#
@@ -4256,6 +4307,7 @@ mod tests {
         let popped = parse_resp(&handle_session_input_pop(&store, &pop_req));
         assert_eq!(popped.get("events").and_then(Json::as_array).unwrap().len(), 1);
         assert_eq!(popped.get_str("quality"), Some("speed_priority"));
+        assert_eq!(popped.get_str("protocol"), Some("video_stream"));
 
         // Verify prune_old_client_installers deletes old versions and keeps the new one
         let rel_dir = dir.join("releases");

@@ -163,8 +163,92 @@ fn handle_connection(mut stream: TcpStream, store: Arc<Mutex<Store>>) {
         }
     }
 
+    // Continuous MJPEG video stream endpoint (real-time push, zero Nginx buffering)
+    if req.method == "GET" && req.path == "/api/v1/sessions/stream" {
+        handle_mjpeg_stream(&mut stream, store, &req);
+        return;
+    }
+
     let resp = api::handle_request(&store, &req);
     let _ = resp.write_to(&mut stream);
+}
+
+fn handle_mjpeg_stream(
+    stream: &mut TcpStream,
+    store: Arc<Mutex<Store>>,
+    req: &nr_core::http::HttpRequest,
+) {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let sid = req.query_param("session_id").unwrap_or("").to_owned();
+    let token = req.query_param("token").unwrap_or("").to_owned();
+    let hub = Arc::clone(&store.lock().unwrap().hub);
+
+    // Validate session & supporter token first
+    {
+        let h = hub.lock().unwrap();
+        let Some(sess) = h.sessions.get(&sid) else {
+            let _ = HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.").write_to(stream);
+            return;
+        };
+        if !nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes()) {
+            let _ = HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.").write_to(stream);
+            return;
+        }
+    }
+
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let hdr = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: multipart/x-mixed-replace; boundary=nrframe\r\n",
+        "Cache-Control: no-store, no-cache, must-revalidate\r\n",
+        "Pragma: no-cache\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "Access-Control-Allow-Origin: *\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let mut last_seq: u64 = 0;
+    loop {
+        let now = nr_core::now_unix_secs();
+        let frame_opt = {
+            let mut h = hub.lock().unwrap();
+            let Some(sess) = h.sessions.get_mut(&sid) else {
+                break;
+            };
+            if sess.state == "ended" || sess.state == "rejected" {
+                break;
+            }
+            sess.updated_at = now;
+            if !sess.frame_bytes.is_empty() && sess.frame_seq > last_seq {
+                last_seq = sess.frame_seq;
+                Some((sess.frame_content_type.clone(), sess.frame_bytes.clone(), sess.frame_seq))
+            } else {
+                None
+            }
+        };
+
+        if let Some((ctype, bytes, seq)) = frame_opt {
+            let part_hdr = format!(
+                "--nrframe\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nX-NR-Frame-Seq: {seq}\r\n\r\n",
+                bytes.len()
+            );
+            if stream.write_all(part_hdr.as_bytes()).is_err()
+                || stream.write_all(&bytes).is_err()
+                || stream.write_all(b"\r\n").is_err()
+                || stream.flush().is_err()
+            {
+                break;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(16));
+        }
+    }
 }
 
 fn handle_ws_session(mut stream: TcpStream, store: Arc<Mutex<Store>>) {

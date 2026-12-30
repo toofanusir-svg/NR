@@ -11,23 +11,40 @@ pub struct QualityProfile {
     pub capture_delay_ms: u64,
 }
 
-pub fn profile_for(quality: &str) -> QualityProfile {
-    match quality {
-        "speed_priority" => QualityProfile {
+pub fn profile_for(quality: &str, protocol: &str) -> QualityProfile {
+    let is_stream = protocol == "video_stream";
+    match (quality, is_stream) {
+        ("speed_priority", true) => QualityProfile {
+            max_width: 720,
+            jpeg_quality: 30,
+            capture_delay_ms: 8,
+        },
+        ("speed_priority", false) => QualityProfile {
             max_width: 800,
-            jpeg_quality: 35,
-            capture_delay_ms: 15,
-        },
-        "quality_priority" => QualityProfile {
-            max_width: 1920,
-            jpeg_quality: 82,
-            capture_delay_ms: 60,
-        },
-        _ => QualityProfile {
-            // balanced
-            max_width: 1024,
-            jpeg_quality: 52,
+            jpeg_quality: 38,
             capture_delay_ms: 30,
+        },
+        ("quality_priority", true) => QualityProfile {
+            max_width: 1440,
+            jpeg_quality: 74,
+            capture_delay_ms: 25,
+        },
+        ("quality_priority", false) => QualityProfile {
+            max_width: 1920,
+            jpeg_quality: 85,
+            capture_delay_ms: 90,
+        },
+        (_, true) => QualityProfile {
+            // balanced continuous video stream
+            max_width: 960,
+            jpeg_quality: 48,
+            capture_delay_ms: 16,
+        },
+        (_, false) => QualityProfile {
+            // balanced VNC snapshot
+            max_width: 1024,
+            jpeg_quality: 55,
+            capture_delay_ms: 45,
         },
     }
 }
