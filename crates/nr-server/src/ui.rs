@@ -52,6 +52,13 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
       <input id="loginPass" type="password" placeholder="رمز عبور" />
       <input id="loginTotp" placeholder="کد TOTP (در صورت فعال‌بودن)" />
       <button onclick="login()">ورود امن</button>
+      <button class="sec" onclick="document.getElementById('verifyBox').classList.toggle('hidden')">تأیید ایمیل با کد ۶ رقمی</button>
+      <div id="verifyBox" class="hidden" style="display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--border)">
+        <input id="verEmail" type="email" placeholder="ایمیل ثبت‌نام‌شده" />
+        <input id="verCode" placeholder="کد ۶ رقمی دریافت‌شده در ایمیل" maxlength="6" style="direction:ltr" />
+        <button class="sec" onclick="verifyEmailWeb()">تأیید ایمیل و دریافت شناسه ۱۲ رقمی</button>
+        <div id="verOut" style="font-size:13px"></div>
+      </div>
       <div id="loginErr" style="color:var(--err);font-size:13px"></div>
       <div id="loginDownloads" style="margin-top:8px;padding-top:10px;border-top:1px solid var(--border);font-size:13px"></div>
     </div>
@@ -64,7 +71,8 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
       <button id="nav-admins" class="hidden" onclick="showTab('admins',this)">مدیران</button>
       <button id="nav-users" class="hidden" onclick="showTab('users',this)">کاربران و شناسه‌ها</button>
       <button id="nav-updates" class="hidden" onclick="showTab('updates',this)">به‌روزرسانی سرور و کلاینت</button>
-      <button id="nav-audit" class="hidden" onclick="showTab('audit',this)">لاگ امنیتی</button>
+      <button id="nav-audit" class="hidden" onclick="showTab('audit',this)">لاگ امنیتی و IPهای بن‌شده</button>
+      <button id="nav-profile" onclick="showTab('profile',this)">پروفایل</button>
     </div>
 
     <div id="tab-overview" class="card">
@@ -160,8 +168,41 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
     </div>
 
     <div id="tab-audit" class="card hidden">
-      <h3>رویدادهای ممیزی و امنیت</h3>
+      <h3>IPها و حساب‌های مسدودشده (Ban)</h3>
+      <div class="row" style="margin-bottom:10px">
+        <input id="unbanInput" placeholder="IP یا ایمیل یا شناسه بن" style="min-width:240px;direction:ltr" />
+        <button class="sec" onclick="unbanTarget(document.getElementById('unbanInput').value)">رفع بن</button>
+        <button class="danger" onclick="unbanTarget('all')">رفع بن همه</button>
+        <button class="sec" onclick="loadAudit()">تازه‌سازی</button>
+      </div>
+      <table><thead><tr><th>IP</th><th>ایمیل / شناسه</th><th>تلاش ناموفق</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody id="bansBody"></tbody></table>
+      <h3 style="margin-top:20px">رویدادهای ممیزی و امنیت</h3>
       <table><thead><tr><th>زمان</th><th>نقش</th><th>عملیات</th><th>هدف</th><th>IP</th></tr></thead><tbody id="auditBody"></tbody></table>
+    </div>
+
+    <div id="tab-profile" class="card hidden">
+      <h3>پروفایل کاربری</h3>
+      <div id="profileMeta" class="stat" style="margin-bottom:14px"></div>
+      <div class="row">
+        <input id="pName" placeholder="نام کامل" />
+        <input id="pPhone" placeholder="شماره تلفن" style="direction:ltr" />
+        <input id="pTelegram" placeholder="آیدی تلگرام" style="direction:ltr" />
+        <select id="pMfa">
+          <option value="email">MFA: ایمیل</option>
+          <option value="phone">MFA: پیامک</option>
+          <option value="telegram">MFA: تلگرام</option>
+          <option value="totp">MFA: اپلیکیشن TOTP</option>
+        </select>
+        <button onclick="saveProfile()">ذخیره پروفایل</button>
+      </div>
+      <h3 style="margin-top:20px">تغییر رمز عبور</h3>
+      <div class="row">
+        <input id="pwCur" type="password" placeholder="رمز فعلی" />
+        <input id="pwNew" type="password" placeholder="رمز جدید (حداقل ۱۰ کاراکتر)" />
+        <input id="pwTotp" placeholder="کد TOTP (در صورت فعال‌بودن)" />
+        <button class="sec" onclick="changePassword()">تغییر رمز عبور</button>
+      </div>
+      <div id="profileOut" style="margin-top:10px;font-size:13px"></div>
     </div>
   </div>
 </div>
@@ -176,10 +217,10 @@ let SEQ = { overview: 0, resellers: 0, admins: 0, users: 0, updates: 0, audit: 0
 let LAST_UPDATE_INFO = null;
 let UPDATE_POLL = null;
 const ROLE_TABS = {
-  root_admin: ['overview','resellers','admins','users','updates','audit'],
-  reseller: ['overview','admins','users'],
-  admin: ['overview','users'],
-  user: ['overview']
+  root_admin: ['overview','resellers','admins','users','updates','audit','profile'],
+  reseller: ['overview','admins','users','profile'],
+  admin: ['overview','users','profile'],
+  user: ['overview','profile']
 };
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const toast = (m) => { const t=document.getElementById('toast'); t.textContent=m; t.style.display='block'; setTimeout(()=>t.style.display='none',3500); };
@@ -195,7 +236,7 @@ async function api(path, opts={}) {
 function allowedTabs() { return ROLE_TABS[ME_ROLE] || ['overview']; }
 function applyRoleUI() {
   const allowed = allowedTabs();
-  ['overview','resellers','admins','users','updates','audit'].forEach(t => {
+  ['overview','resellers','admins','users','updates','audit','profile'].forEach(t => {
     const nav = document.getElementById('nav-' + t);
     if (nav) nav.classList.toggle('hidden', !allowed.includes(t));
   });
@@ -338,11 +379,75 @@ async function loadUpdates() {
   document.getElementById('serverVerLine').innerHTML = 'نسخه فعلی: <code>' + esc(st.server_version) + '</code> • کامیت: <code>' + esc(st.server_commit||'unknown') + '</code>';
   if (!UPDATE_POLL) loadServerUpdateStatus();
 }
+async function verifyEmailWeb() {
+  const out = document.getElementById('verOut');
+  out.style.color = 'var(--muted)'; out.textContent = 'در حال بررسی کد...';
+  try {
+    const d = await api('/api/v1/auth/verify-email', {method:'POST', body:JSON.stringify({
+      email: document.getElementById('verEmail').value,
+      code: document.getElementById('verCode').value
+    })});
+    out.style.color = 'var(--ok)';
+    out.innerHTML = '✅ ' + esc(d.message) + (d.public_id ? ' — شناسه ۱۲ رقمی: <code>' + esc(d.public_id) + '</code>' : '');
+    toast('ایمیل تأیید شد');
+  } catch (e) { out.style.color = 'var(--err)'; out.textContent = e.message; }
+}
+async function loadProfile() {
+  const me = await api('/api/v1/me');
+  document.getElementById('profileMeta').innerHTML =
+    'ایمیل: <code>' + esc(me.email) + '</code> • نقش: <span class="badge">' + esc(me.role) + '</span>' +
+    (me.public_id ? ' • شناسه ۱۲ رقمی: <code>' + esc(me.public_id) + '</code>' : '');
+  document.getElementById('pName').value = me.full_name || '';
+  document.getElementById('pPhone').value = me.phone || '';
+  document.getElementById('pTelegram').value = me.telegram || '';
+  document.getElementById('pMfa').value = me.preferred_mfa_channel || 'email';
+}
+async function saveProfile() {
+  const out = document.getElementById('profileOut');
+  try {
+    const me = await api('/api/v1/me', {method:'PATCH', body:JSON.stringify({
+      full_name: pName.value, phone: pPhone.value, telegram: pTelegram.value, preferred_mfa_channel: pMfa.value
+    })});
+    document.getElementById('whoami').textContent = me.full_name + ' (' + me.role + ')';
+    out.style.color = 'var(--ok)'; out.textContent = '✅ پروفایل ذخیره شد.';
+    toast('پروفایل به‌روزرسانی شد');
+  } catch (e) { out.style.color = 'var(--err)'; out.textContent = e.message; toast(e.message); }
+}
+async function changePassword() {
+  const out = document.getElementById('profileOut');
+  try {
+    await api('/api/v1/me/change-password', {method:'POST', body:JSON.stringify({
+      current_password: pwCur.value, new_password: pwNew.value, totp_code: pwTotp.value
+    })});
+    pwCur.value = ''; pwNew.value = ''; pwTotp.value = '';
+    out.style.color = 'var(--ok)'; out.textContent = '✅ رمز عبور با موفقیت تغییر کرد.';
+    toast('رمز عبور تغییر کرد');
+  } catch (e) { out.style.color = 'var(--err)'; out.textContent = e.message; toast(e.message); }
+}
+async function unbanTarget(target) {
+  if (!target || !target.trim()) { toast('IP یا ایمیل یا شناسه را وارد کنید.'); return; }
+  try {
+    const body = target === 'all' ? { all: true } : { target: target.trim() };
+    const d = await api('/api/v1/security/bans/unban', {method:'POST', body:JSON.stringify(body)});
+    toast('رفع بن انجام شد (' + (d.released_count || 0) + ' مورد)');
+    document.getElementById('unbanInput').value = '';
+    await loadAudit();
+  } catch (e) { toast(e.message); }
+}
 async function loadAudit() {
   if (ME_ROLE !== 'root_admin') return;
   const seq = ++SEQ.audit;
-  const au = await api('/api/v1/audit-logs');
+  const [au, bn] = await Promise.all([
+    api('/api/v1/audit-logs'),
+    api('/api/v1/security/bans')
+  ]);
   if (seq === SEQ.audit) {
+    const nowSec = bn.server_time || Math.floor(Date.now()/1000);
+    const bans = bn.items || [];
+    document.getElementById('bansBody').innerHTML = bans.map(b => {
+      const st = b.is_permanent ? '<span class="badge err">دائمی</span>' : ('<span class="badge">' + Math.max(0, (b.locked_until||0) - nowSec) + ' ثانیه باقی‌مانده</span>');
+      return `<tr><td><code>${esc(b.ip||'-')}</code></td><td>${esc(b.identifier||'-')}</td><td>${b.failed_attempts||0}</td><td>${st}</td><td><button class="sec" onclick="unbanTarget('${esc(b.id)}')">رفع بن</button></td></tr>`;
+    }).join('') || '<tr><td colspan="5" style="color:var(--muted)">هیچ IP یا حساب مسدودشده‌ای وجود ندارد</td></tr>';
     CACHE.audit = au.items || [];
     document.getElementById('auditBody').innerHTML = CACHE.audit.slice(0,40).map(x=>`<tr><td>${new Date(x.occurred_at*1000).toLocaleString('fa-IR')}</td><td>${esc(x.actor_role)}</td><td><code>${esc(x.action)}</code></td><td>${esc(x.target)}</td><td>${esc(x.ip)}</td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">رویدادی ثبت نشده است</td></tr>';
   }
@@ -355,6 +460,7 @@ async function loadTab(tab) {
     else if (tab === 'users') await Promise.all([loadUsers(), ['root_admin','reseller'].includes(ME_ROLE) ? loadAdmins() : Promise.resolve()]);
     else if (tab === 'updates') await loadUpdates();
     else if (tab === 'audit') await loadAudit();
+    else if (tab === 'profile') await loadProfile();
   } catch (e) { toast(e.message); }
 }
 async function refresh() { await loadTab(ACTIVE_TAB); }

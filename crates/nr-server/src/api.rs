@@ -173,6 +173,8 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
 
         ("GET", "/api/v1/infra/relays") => handle_list_relays(store, &role),
         ("GET", "/api/v1/audit-logs") => handle_list_audit_logs(store, &role),
+        ("GET", "/api/v1/security/bans") => handle_list_bans(store, &role),
+        ("POST", "/api/v1/security/bans/unban") => handle_unban(store, req, &account_id, &role),
         ("GET", "/api/v1/settings") => handle_get_settings(store, &role),
         ("PUT", "/api/v1/settings") => handle_put_settings(store, req, &account_id, &role),
 
@@ -363,7 +365,26 @@ fn is_scope_locked(s: &Store, scope_key: &str, now: u64) -> bool {
     })
 }
 
-fn record_failed_attempt(s: &mut Store, scope_key: &str, account_id: Option<&str>, now: u64) {
+fn client_ip(req: &HttpRequest) -> String {
+    if let Some(ip) = req.header("x-real-ip").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return ip.to_owned();
+    }
+    if let Some(xff) = req.header("x-forwarded-for") {
+        if let Some(first) = xff.split(',').next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return first.to_owned();
+        }
+    }
+    req.remote_ip.clone()
+}
+
+fn record_failed_attempt(
+    s: &mut Store,
+    scope_key: &str,
+    account_id: Option<&str>,
+    ip: &str,
+    identifier: &str,
+    now: u64,
+) {
     let mut found_idx = None;
     for (i, l) in s.array("lockouts").iter().enumerate() {
         if l.get_str("scope_key") == Some(scope_key)
@@ -384,6 +405,8 @@ fn record_failed_attempt(s: &mut Store, scope_key: &str, account_id: Option<&str
         };
         let next = prev_attempts + 1;
         entry.set("failed_attempts", Json::from(next));
+        entry.set("ip", Json::from(ip));
+        entry.set("identifier", Json::from(identifier));
         entry.set("updated_at", Json::from(now));
         if next >= AUTH_MAX_FAILED_ATTEMPTS {
             let lock_until = now + AUTH_LOCKOUT_SECONDS;
@@ -400,6 +423,8 @@ fn record_failed_attempt(s: &mut Store, scope_key: &str, account_id: Option<&str
         l.set("id", Json::from(random_uuid_v4()));
         l.set("scope_key", Json::from(scope_key));
         l.set("account_id", Json::from(account_id.unwrap_or("")));
+        l.set("ip", Json::from(ip));
+        l.set("identifier", Json::from(identifier));
         l.set("failed_attempts", Json::from(1u32));
         l.set("locked_until", Json::from(0u64));
         l.set("is_permanent", Json::from(false));
@@ -428,13 +453,14 @@ fn handle_login(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
     let totp_code = body.get_str("totp_code").unwrap_or("");
 
     let now = now_unix_secs();
-    let key_ip = format!("acc_ip:{}", Store::hash_key(&format!("{identifier}|{}", req.remote_ip)));
+    let ip = client_ip(req);
+    let key_ip = format!("acc_ip:{}", Store::hash_key(&format!("{identifier}|{ip}")));
     let key_dev = format!("acc_dev:{}", Store::hash_key(&format!("{identifier}|{device_fp}")));
 
     let mut s = store.lock().unwrap();
     if is_scope_locked(&s, &key_ip, now) || is_scope_locked(&s, &key_dev, now) {
         dummy_verify();
-        s.audit(None, "anonymous", "auth.login_blocked", &identifier, &req.remote_ip, Json::obj());
+        s.audit(None, "anonymous", "auth.login_blocked", &identifier, &ip, Json::obj());
         let _ = s.save();
         return HttpResponse::error(401, "AUTH_INVALID_CREDENTIALS", NON_LEAKING_LOGIN_MSG);
     }
@@ -444,8 +470,8 @@ fn handle_login(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         Some(a) => a,
         None => {
             dummy_verify();
-            record_failed_attempt(&mut s, &key_ip, None, now);
-            record_failed_attempt(&mut s, &key_dev, None, now);
+            record_failed_attempt(&mut s, &key_ip, None, &ip, &identifier, now);
+            record_failed_attempt(&mut s, &key_dev, None, &ip, &identifier, now);
             let _ = s.save();
             return HttpResponse::error(401, "AUTH_INVALID_CREDENTIALS", NON_LEAKING_LOGIN_MSG);
         }
@@ -457,9 +483,9 @@ fn handle_login(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
     let pass_hash = acc.get_str("password_hash").unwrap_or("");
 
     if status != "active" || !verify_secret(password, pass_hash) {
-        record_failed_attempt(&mut s, &key_ip, Some(&acc_id), now);
-        record_failed_attempt(&mut s, &key_dev, Some(&acc_id), now);
-        s.audit(Some(&acc_id), &role, "auth.login_failed", &acc_id, &req.remote_ip, Json::obj());
+        record_failed_attempt(&mut s, &key_ip, Some(&acc_id), &ip, &identifier, now);
+        record_failed_attempt(&mut s, &key_dev, Some(&acc_id), &ip, &identifier, now);
+        s.audit(Some(&acc_id), &role, "auth.login_failed", &acc_id, &ip, Json::obj());
         let _ = s.save();
         return HttpResponse::error(401, "AUTH_INVALID_CREDENTIALS", NON_LEAKING_LOGIN_MSG);
     }
@@ -470,7 +496,7 @@ fn handle_login(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
             return HttpResponse::error(401, "AUTH_MFA_REQUIRED", "کد احراز هویت دومرحله‌ای (TOTP) الزامی است.");
         }
         if !verify_totp(secret, totp_code, now) {
-            record_failed_attempt(&mut s, &key_ip, Some(&acc_id), now);
+            record_failed_attempt(&mut s, &key_ip, Some(&acc_id), &ip, &identifier, now);
             let _ = s.save();
             return HttpResponse::error(401, "AUTH_INVALID_CREDENTIALS", NON_LEAKING_LOGIN_MSG);
         }
@@ -2465,6 +2491,53 @@ fn handle_list_audit_logs(store: &SharedStore, role: &str) -> HttpResponse {
     HttpResponse::json(200, &out)
 }
 
+fn handle_list_bans(store: &SharedStore, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد به لیست IPهای مسدود دسترسی دارد.");
+    }
+    let now = now_unix_secs();
+    let s = store.lock().unwrap();
+    let items = s.list_active_bans(now);
+    let mut out = Json::obj();
+    out.set("items", Json::Array(items));
+    out.set("server_time", Json::from(now));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_unban(store: &SharedStore, req: &HttpRequest, actor_id: &str, role: &str) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز به رفع بن است.");
+    }
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let target = if body.get_bool("all").unwrap_or(false) {
+        "all".to_owned()
+    } else {
+        body.get_str("target")
+            .or_else(|| body.get_str("id"))
+            .or_else(|| body.get_str("ip"))
+            .or_else(|| body.get_str("identifier"))
+            .or_else(|| body.get_str("email"))
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    if target.is_empty() {
+        return HttpResponse::error(400, "VALIDATION_ERROR", "مقدار ip، id، ایمیل یا all را مشخص کنید.");
+    }
+    let mut s = store.lock().unwrap();
+    let released = s.unban_target(&target);
+    let ip = client_ip(req);
+    s.audit(Some(actor_id), role, "security.unbanned", &target, &ip, Json::obj());
+    let _ = s.save();
+    let mut out = Json::obj();
+    out.set("released_count", Json::from(released as u64));
+    out.set("target", Json::from(target));
+    HttpResponse::json(200, &out)
+}
+
 fn handle_get_settings(store: &SharedStore, role: &str) -> HttpResponse {
     if role != "root_admin" {
         return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
@@ -3954,6 +4027,50 @@ mod tests {
         let end_body = format!(r#"{{"session_id":"{sid}","token":"{sup_tok}"}}"#);
         let ended = parse_resp(&handle_session_end(&store, &json_req("POST", "/api/v1/sessions/end", &end_body)));
         assert_eq!(ended.get_str("state"), Some("ended"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ban_list_and_unban_by_ip_or_email() {
+        let (store, root_id, dir) = test_store();
+        let now = now_unix_secs();
+
+        {
+            let mut s = store.lock().unwrap();
+            let key = format!("acc_ip:{}", Store::hash_key("bad@nr.test|10.20.30.40"));
+            for _ in 0..3 {
+                record_failed_attempt(&mut s, &key, None, "10.20.30.40", "bad@nr.test", now);
+            }
+            let _ = s.save();
+        }
+
+        // Non-root cannot view or unban
+        assert_eq!(handle_list_bans(&store, "admin").status, 403);
+        assert_eq!(
+            handle_unban(&store, &json_req("POST", "/api/v1/security/bans/unban", r#"{"ip":"10.20.30.40"}"#), "a", "admin").status,
+            403
+        );
+
+        // Root sees the banned IP and email
+        let bans_resp = parse_resp(&handle_list_bans(&store, "root_admin"));
+        let items = bans_resp.get("items").and_then(Json::as_array).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get_str("ip"), Some("10.20.30.40"));
+        assert_eq!(items[0].get_str("identifier"), Some("bad@nr.test"));
+
+        // Unban by IP
+        let unban_resp = parse_resp(&handle_unban(
+            &store,
+            &json_req("POST", "/api/v1/security/bans/unban", r#"{"ip":"10.20.30.40"}"#),
+            &root_id,
+            "root_admin",
+        ));
+        assert_eq!(unban_resp.get_u64("released_count"), Some(1));
+
+        // Ban list is now empty
+        let after = parse_resp(&handle_list_bans(&store, "root_admin"));
+        assert_eq!(after.get("items").and_then(Json::as_array).unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

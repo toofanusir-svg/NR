@@ -21,6 +21,8 @@ fn main() {
     );
     let mut ticket_secret = std::env::var("NR_TICKET_SECRET").ok();
     let mut check_update_url: Option<String> = None;
+    let mut list_bans = false;
+    let mut unban_target: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -45,9 +47,54 @@ fn main() {
                 check_update_url = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--list-bans" => {
+                list_bans = true;
+            }
+            "--unban" if i + 1 < args.len() => {
+                unban_target = Some(args[i + 1].clone());
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
+    }
+
+    if list_bans || unban_target.is_some() {
+        let mut store = Store::load_or_init(&data_dir, ticket_secret).unwrap_or_else(|e| {
+            eprintln!("[nr-server] failed to open store: {e}");
+            std::process::exit(1);
+        });
+        if let Some(target) = unban_target {
+            let count = store.unban_target(&target);
+            store.audit(None, "cli", "security.unbanned", &target, "cli", Json::obj());
+            if let Err(e) = store.save() {
+                eprintln!("[nr-server] failed to save store: {e}");
+                std::process::exit(1);
+            }
+            println!("[nr-server] Unbanned {count} entry/entries matching '{target}'.");
+            return;
+        }
+        let now = nr_core::now_unix_secs();
+        let bans = store.list_active_bans(now);
+        if bans.is_empty() {
+            println!("[nr-server] No active IP/account bans.");
+            return;
+        }
+        println!("ID\tIP\tIDENTIFIER\tATTEMPTS\tSTATUS");
+        for b in bans {
+            let id = b.get_str("id").unwrap_or("-");
+            let ip = b.get_str("ip").filter(|s| !s.is_empty()).unwrap_or("-");
+            let ident = b.get_str("identifier").filter(|s| !s.is_empty()).unwrap_or("-");
+            let att = b.get_u32("failed_attempts").unwrap_or(0);
+            let status = if b.get_bool("is_permanent").unwrap_or(false) {
+                "PERMANENT".to_owned()
+            } else {
+                let left = b.get_u64("locked_until").unwrap_or(0).saturating_sub(now);
+                format!("LOCKED({left}s left)")
+            };
+            println!("{id}\t{ip}\t{ident}\t{att}\t{status}");
+        }
+        return;
     }
 
     if let Some(url) = check_update_url {

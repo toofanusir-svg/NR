@@ -663,6 +663,9 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
         ("POST", "/local/register") => {
             proxy_pass(&state, "POST", "/api/v1/auth/register", None, Some(req.body_str()))
         }
+        ("POST", "/local/verify-email") => {
+            proxy_pass(&state, "POST", "/api/v1/auth/verify-email", None, Some(req.body_str()))
+        }
         ("POST", "/local/session-request") => {
             if bearer.is_some() {
                 proxy_pass(
@@ -906,6 +909,10 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
       <input id="regName" placeholder="نام کامل (برای ثبت‌نام)" />
       <input id="regAdminCode" placeholder="کد امنیتی مدیر (اختیاری)" />
       <button class="sec" onclick="registerAcc()">ثبت‌نام بدون نیاز به ادمین</button>
+    </div>
+    <div id="verifyEmailBox" class="row" style="margin-top:10px;padding-top:10px;border-top:1px solid #24334d">
+      <input id="verifyCode" placeholder="کد تأیید ۶ رقمی ایمیل" maxlength="6" style="direction:ltr" />
+      <button class="sec" onclick="verifyEmailClient()">تأیید ایمیل</button>
     </div>
     <div id="authOut" class="muted" style="margin-top:8px"></div>
   </div>
@@ -1193,7 +1200,21 @@ async function registerAcc() {{
     }})}});
     const d = await r.json();
     if (!r.ok) {{ authOut.className = 'err'; authOut.textContent = (d.error && d.error.message) || 'خطا در ثبت‌نام'; return; }}
-    authOut.className = 'ok'; authOut.textContent = d.message || 'ثبت‌نام انجام شد.';
+    authOut.className = 'ok';
+    authOut.textContent = (d.message || 'ثبت‌نام انجام شد.') + ' کد ۶ رقمی را در کادر «کد تأیید ۶ رقمی ایمیل» بالا وارد کنید.' + (d.dev_otp ? (' (کد تست: ' + d.dev_otp + ')') : '');
+  }} catch (e) {{ authOut.className = 'err'; authOut.textContent = e.message; }}
+}}
+async function verifyEmailClient() {{
+  authOut.className = 'muted'; authOut.textContent = 'در حال تأیید ایمیل...';
+  try {{
+    const r = await fetch('/local/verify-email', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      email: email.value, code: verifyCode.value
+    }})}});
+    const d = await r.json();
+    if (!r.ok) {{ authOut.className = 'err'; authOut.textContent = (d.error && d.error.message) || 'کد تأیید نامعتبر است'; return; }}
+    if (d.public_id) myId.textContent = fmtId(d.public_id);
+    authOut.className = 'ok';
+    authOut.textContent = (d.message || 'ایمیل تأیید شد.') + (d.public_id ? (' | شناسه ۱۲ رقمی: ' + d.public_id) : '');
   }} catch (e) {{ authOut.className = 'err'; authOut.textContent = e.message; }}
 }}
 async function loadUsers() {{

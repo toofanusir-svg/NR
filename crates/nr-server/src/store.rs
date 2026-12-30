@@ -314,6 +314,59 @@ impl Store {
         }
     }
 
+    pub fn list_active_bans(&self, now: u64) -> Vec<Json> {
+        self.array("lockouts")
+            .iter()
+            .filter(|l| {
+                !l.get_bool("released").unwrap_or(false)
+                    && (l.get_bool("is_permanent").unwrap_or(false)
+                        || l.get_u64("locked_until").unwrap_or(0) > now)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Releases lockouts matching `id`, `ip`, `identifier` (email), `scope_key`, or `"all"`.
+    /// Returns the number of released entries.
+    pub fn unban_target(&mut self, target: &str) -> usize {
+        let t = target.trim();
+        let tl = t.to_lowercase();
+        let unban_all = tl == "all" || tl == "*";
+        let mut released_count = 0usize;
+        let mut affected_accounts: Vec<String> = Vec::new();
+        for l in self.array_mut("lockouts") {
+            if l.get_bool("released").unwrap_or(false) {
+                continue;
+            }
+            let matched = unban_all
+                || l.get_str("id") == Some(t)
+                || l.get_str("ip").map(|x| x == t).unwrap_or(false)
+                || l.get_str("scope_key") == Some(t)
+                || l.get_str("identifier")
+                    .map(|x| !x.is_empty() && x.trim().to_lowercase() == tl)
+                    .unwrap_or(false);
+            if matched {
+                l.set("released", Json::from(true));
+                l.set("locked_until", Json::from(0u64));
+                l.set("is_permanent", Json::from(false));
+                l.set("failed_attempts", Json::from(0u32));
+                if let Some(aid) = l.get_str("account_id").filter(|x| !x.is_empty()) {
+                    affected_accounts.push(aid.to_owned());
+                }
+                released_count += 1;
+            }
+        }
+        for aid in affected_accounts {
+            if let Some(acc) = self.find_account_mut(&aid) {
+                acc.set("lockout_strikes", Json::from(0u32));
+                if acc.get_str("status") == Some("locked") {
+                    acc.set("status", Json::from("active"));
+                }
+            }
+        }
+        released_count
+    }
+
     pub fn hash_key(raw: &str) -> String {
         hex_encode(&sha256(raw.as_bytes()))
     }
