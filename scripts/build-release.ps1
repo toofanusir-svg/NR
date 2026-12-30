@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.1.0"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -7,6 +7,14 @@ $Cargo = "$env:USERPROFILE\.cargo\bin\cargo.exe"
 if (-not (Test-Path $Cargo)) { $Cargo = "cargo" }
 
 $Root = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+    if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $matches[1]
+    } else {
+        $Version = "0.2.0"
+    }
+}
 Push-Location $Root
 
 # Auto-load Visual Studio 2022 BuildTools environment if link.exe is not in PATH

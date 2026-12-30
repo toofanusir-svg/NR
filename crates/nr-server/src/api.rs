@@ -59,11 +59,18 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         return handle_download_client_app(store, "user");
     }
 
-    // Public device ID claim, guest heartbeat & guest session request (works without login or admin)
+    // Public device ID claim, guest heartbeat & live session signaling/streaming
     match (method, path) {
         ("POST", "/api/v1/devices/claim-id") => return handle_claim_device_id(store, req),
         ("POST", "/api/v1/devices/guest-heartbeat") => return handle_guest_heartbeat(store, req),
         ("POST", "/api/v1/sessions/guest-request") => return handle_guest_session_request(store, req),
+        ("POST", "/api/v1/sessions/respond") => return handle_session_respond(store, req),
+        ("GET", "/api/v1/sessions/status") => return handle_session_status(store, req),
+        ("POST", "/api/v1/sessions/end") => return handle_session_end(store, req),
+        ("POST", "/api/v1/sessions/frame") => return handle_session_frame_upload(store, req),
+        ("GET", "/api/v1/sessions/frame") => return handle_session_frame_download(store, req),
+        ("POST", "/api/v1/sessions/input") => return handle_session_input_push(store, req),
+        ("GET", "/api/v1/sessions/input") => return handle_session_input_pop(store, req),
         _ => {}
     }
 
@@ -1830,10 +1837,18 @@ fn handle_guest_heartbeat(store: &SharedStore, req: &HttpRequest) -> HttpRespons
             break;
         }
     }
+    let hub = std::sync::Arc::clone(&s.hub);
+    drop(s);
+    let pending = {
+        let mut h = hub.lock().unwrap();
+        h.prune_stale(now);
+        h.pending_for_public_id(&public_id)
+    };
 
     let mut out = Json::obj();
     out.set("status", Json::from("live"));
     out.set("public_id", Json::from(public_id));
+    out.set("pending_sessions", Json::Array(pending));
     HttpResponse::json(200, &out)
 }
 
@@ -1998,7 +2013,8 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
     let max_bps = 10_485_760u64;
     let sig_supporter = sign_ticket(&s.ticket_secret, &session_id_hex, "supporter", &relay_id, expires_at, max_bps);
 
-    let supporter_id = guest_user.get_str("public_id").unwrap_or(device_uid);
+    let supporter_id = guest_user.get_str("public_id").unwrap_or(device_uid).to_owned();
+    let quality = body.get_str("quality").unwrap_or("balanced").to_owned();
     let mut rec = Json::obj();
     rec.set("id", Json::from(session_id_hex.clone()));
     rec.set("supporter_account_id", Json::from(format!("guest:{supporter_id}")));
@@ -2007,14 +2023,25 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
     rec.set("reseller_id", Json::from(target_user.get_str("reseller_id").unwrap_or("root")));
     rec.set("transport_mode", Json::from("p2p_or_relay"));
     rec.set("relay_id", Json::from(relay_id.clone()));
-    rec.set("result", Json::from("active"));
+    rec.set("result", Json::from("pending"));
     rec.set("started_at", Json::from(now));
     s.push("remote_sessions", rec);
     s.audit(None, "guest", "session.guest_requested", target_pid, &req.remote_ip, Json::obj());
     let _ = s.save();
 
+    let hub = std::sync::Arc::clone(&s.hub);
+    drop(s);
+    let (supporter_token, supportee_token) = register_live_session(
+        &hub,
+        &session_id_hex,
+        target_pid,
+        &format!("مهمان ({supporter_id})"),
+        &quality,
+        now,
+    );
+
     let mut ticket = Json::obj();
-    ticket.set("session_id", Json::from(session_id_hex));
+    ticket.set("session_id", Json::from(session_id_hex.clone()));
     ticket.set("role", Json::from("supporter"));
     ticket.set("relay_id", Json::from(relay_id));
     ticket.set("expires_at", Json::from(expires_at));
@@ -2023,6 +2050,10 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
 
     let mut out = Json::obj();
     out.set("ticket", ticket);
+    out.set("session_id", Json::from(session_id_hex));
+    out.set("supporter_token", Json::from(supporter_token));
+    out.set("supportee_token_issued", Json::from(!supportee_token.is_empty()));
+    out.set("state", Json::from("pending"));
     out.set("target_public_id", Json::from(target_pid));
     HttpResponse::json(201, &out)
 }
@@ -2036,11 +2067,17 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
     if nr_proto::PublicId::parse(target_pid).is_err() {
         return HttpResponse::error(400, "INVALID_PUBLIC_ID", "شناسه مقصد باید دقیقاً ۱۲ رقم باشد.");
     }
+    let quality = body.get_str("quality").unwrap_or("balanced").to_owned();
     let mut s = store.lock().unwrap();
     let target_user = match s.array("users").iter().find(|u| u.get_str("public_id") == Some(target_pid)) {
         Some(u) => u.clone(),
         None => return HttpResponse::error(404, "PEER_NOT_FOUND", "دستگاه مقصد یافت نشد."),
     };
+    let from_label = s
+        .find_account_by_id(actor_id)
+        .and_then(|a| a.get_str("full_name"))
+        .unwrap_or("پشتیبان")
+        .to_owned();
     let session_id_hex = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![1; 16]));
     let relay_id = s
         .array("relays")
@@ -2061,14 +2098,25 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
     rec.set("reseller_id", Json::from(target_user.get_str("reseller_id").unwrap_or("")));
     rec.set("transport_mode", Json::from("p2p_or_relay"));
     rec.set("relay_id", Json::from(relay_id.clone()));
-    rec.set("result", Json::from("active"));
+    rec.set("result", Json::from("pending"));
     rec.set("started_at", Json::from(now));
     s.push("remote_sessions", rec);
     s.audit(Some(actor_id), role, "session.requested", target_pid, &req.remote_ip, Json::obj());
     let _ = s.save();
 
+    let hub = std::sync::Arc::clone(&s.hub);
+    drop(s);
+    let (supporter_token, _supportee_token) = register_live_session(
+        &hub,
+        &session_id_hex,
+        target_pid,
+        &from_label,
+        &quality,
+        now,
+    );
+
     let mut ticket = Json::obj();
-    ticket.set("session_id", Json::from(session_id_hex));
+    ticket.set("session_id", Json::from(session_id_hex.clone()));
     ticket.set("role", Json::from("supporter"));
     ticket.set("relay_id", Json::from(relay_id));
     ticket.set("expires_at", Json::from(expires_at));
@@ -2077,8 +2125,256 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
 
     let mut out = Json::obj();
     out.set("ticket", ticket);
+    out.set("session_id", Json::from(session_id_hex));
+    out.set("supporter_token", Json::from(supporter_token));
+    out.set("state", Json::from("pending"));
     out.set("target_public_id", Json::from(target_pid));
     HttpResponse::json(201, &out)
+}
+
+fn register_live_session(
+    hub: &std::sync::Arc<std::sync::Mutex<crate::store::SessionHub>>,
+    session_id: &str,
+    target_public_id: &str,
+    from_label: &str,
+    quality: &str,
+    now: u64,
+) -> (String, String) {
+    let sup_tok = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![2u8; 16]));
+    let see_tok = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![3u8; 16]));
+    let mut h = hub.lock().unwrap();
+    h.prune_stale(now);
+    h.sessions.insert(
+        session_id.to_owned(),
+        crate::store::LiveSession {
+            session_id: session_id.to_owned(),
+            target_public_id: target_public_id.to_owned(),
+            from_label: from_label.to_owned(),
+            quality: quality.to_owned(),
+            supporter_token: sup_tok.clone(),
+            supportee_token: see_tok.clone(),
+            state: "pending".to_owned(),
+            created_at: now,
+            updated_at: now,
+            frame_seq: 0,
+            frame_width: 0,
+            frame_height: 0,
+            frame_content_type: "image/jpeg".to_owned(),
+            frame_bytes: Vec::new(),
+            input_queue: std::collections::VecDeque::new(),
+        },
+    );
+    (sup_tok, see_tok)
+}
+
+fn handle_session_respond(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let sid = body.get_str("session_id").unwrap_or("").trim();
+    let token = body
+        .get_str("supportee_token")
+        .or_else(|| body.get_str("token"))
+        .unwrap_or("")
+        .trim();
+    let accept = body.get_bool("accept").unwrap_or(false);
+    let now = now_unix_secs();
+
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let new_state = {
+        let mut h = hub.lock().unwrap();
+        let Some(sess) = h.sessions.get_mut(sid) else {
+            return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+        };
+        if !nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes()) {
+            return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+        }
+        sess.state = if accept { "active" } else { "rejected" }.to_owned();
+        sess.updated_at = now;
+        sess.state.clone()
+    };
+
+    let mut out = Json::obj();
+    out.set("session_id", Json::from(sid));
+    out.set("state", Json::from(new_state));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_session_status(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let sid = req.query_param("session_id").unwrap_or("");
+    let token = req.query_param("token").unwrap_or("");
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let h = hub.lock().unwrap();
+    let Some(sess) = h.sessions.get(sid) else {
+        return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+    };
+    let is_sup = nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes());
+    let is_see = nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes());
+    if !is_sup && !is_see {
+        return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+    }
+    let mut out = Json::obj();
+    out.set("session_id", Json::from(sid));
+    out.set("state", Json::from(sess.state.clone()));
+    out.set("frame_seq", Json::from(sess.frame_seq));
+    out.set("frame_width", Json::from(sess.frame_width));
+    out.set("frame_height", Json::from(sess.frame_height));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_session_end(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let sid = body.get_str("session_id").unwrap_or("").trim();
+    let token = body.get_str("token").unwrap_or("").trim();
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    {
+        let mut h = hub.lock().unwrap();
+        let Some(sess) = h.sessions.get_mut(sid) else {
+            return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+        };
+        let is_sup = nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes());
+        let is_see = nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes());
+        if !is_sup && !is_see {
+            return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+        }
+        sess.state = "ended".to_owned();
+        sess.updated_at = now;
+        sess.frame_bytes.clear();
+        sess.input_queue.clear();
+    }
+    let mut out = Json::obj();
+    out.set("session_id", Json::from(sid));
+    out.set("state", Json::from("ended"));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_session_frame_upload(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let sid = req.query_param("session_id").unwrap_or("");
+    let token = req.query_param("token").unwrap_or("");
+    let width: u32 = req.query_param("w").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let height: u32 = req.query_param("h").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ctype = req
+        .header("content-type")
+        .unwrap_or("image/jpeg")
+        .to_owned();
+    if req.body.is_empty() || req.body.len() > 6 * 1024 * 1024 {
+        return HttpResponse::error(400, "INVALID_FRAME", "اندازه فریم نامعتبر است.");
+    }
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let mut h = hub.lock().unwrap();
+    let Some(sess) = h.sessions.get_mut(sid) else {
+        return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+    };
+    if !nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes()) {
+        return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+    }
+    if sess.state != "active" {
+        return HttpResponse::error(409, "SESSION_NOT_ACTIVE", "نشست فعال نیست.");
+    }
+    sess.frame_bytes = req.body.clone();
+    sess.frame_content_type = ctype;
+    sess.frame_width = width;
+    sess.frame_height = height;
+    sess.frame_seq = sess.frame_seq.saturating_add(1);
+    sess.updated_at = now;
+    HttpResponse::no_content()
+}
+
+fn handle_session_frame_download(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let sid = req.query_param("session_id").unwrap_or("");
+    let token = req.query_param("token").unwrap_or("");
+    let after_seq: u64 = req
+        .query_param("after_seq")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let mut h = hub.lock().unwrap();
+    let Some(sess) = h.sessions.get_mut(sid) else {
+        return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+    };
+    if !nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes()) {
+        return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+    }
+    sess.updated_at = now;
+    if sess.frame_bytes.is_empty() || sess.frame_seq <= after_seq {
+        let mut resp = HttpResponse::no_content();
+        resp.headers.push(("X-NR-State".to_owned(), sess.state.clone()));
+        resp.headers.push(("X-NR-Frame-Seq".to_owned(), sess.frame_seq.to_string()));
+        return resp;
+    }
+    let mut resp = HttpResponse::new(
+        200,
+        "OK",
+        &sess.frame_content_type.clone(),
+        sess.frame_bytes.clone(),
+    );
+    resp.headers.push(("Cache-Control".to_owned(), "no-store".to_owned()));
+    resp.headers.push(("X-NR-State".to_owned(), sess.state.clone()));
+    resp.headers.push(("X-NR-Frame-Seq".to_owned(), sess.frame_seq.to_string()));
+    resp.headers.push(("X-NR-Width".to_owned(), sess.frame_width.to_string()));
+    resp.headers.push(("X-NR-Height".to_owned(), sess.frame_height.to_string()));
+    resp
+}
+
+fn handle_session_input_push(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let sid = body.get_str("session_id").unwrap_or("").trim();
+    let token = body.get_str("token").unwrap_or("").trim();
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let mut h = hub.lock().unwrap();
+    let Some(sess) = h.sessions.get_mut(sid) else {
+        return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+    };
+    if !nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes()) {
+        return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+    }
+    if sess.state != "active" {
+        return HttpResponse::error(409, "SESSION_NOT_ACTIVE", "نشست فعال نیست.");
+    }
+    sess.updated_at = now;
+    if let Some(events) = body.get("events").and_then(Json::as_array) {
+        for ev in events.iter().take(50) {
+            if sess.input_queue.len() >= 200 {
+                sess.input_queue.pop_front();
+            }
+            sess.input_queue.push_back(ev.clone());
+        }
+    }
+    HttpResponse::no_content()
+}
+
+fn handle_session_input_pop(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let sid = req.query_param("session_id").unwrap_or("");
+    let token = req.query_param("token").unwrap_or("");
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    let (state, events) = {
+        let mut h = hub.lock().unwrap();
+        let Some(sess) = h.sessions.get_mut(sid) else {
+            return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+        };
+        if !nr_crypto::constant_time_eq(sess.supportee_token.as_bytes(), token.as_bytes()) {
+            return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+        }
+        sess.updated_at = now;
+        let drained: Vec<Json> = sess.input_queue.drain(..).collect();
+        (sess.state.clone(), drained)
+    };
+    let mut out = Json::obj();
+    out.set("state", Json::from(state));
+    out.set("events", Json::Array(events));
+    HttpResponse::json(200, &out)
 }
 
 fn handle_terminate_session(store: &SharedStore, id: &str, actor_id: &str, role: &str, ip: &str) -> HttpResponse {
@@ -3568,6 +3864,96 @@ mod tests {
         let dl_a = handle_download_client_app(&store, "admin");
         assert_eq!(dl_a.status, 200);
         assert_eq!(dl_a.body, b"MZadmin-installer-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_session_consent_frame_and_input_relay() {
+        let (store, _root_id, dir) = test_store();
+
+        let g1 = parse_resp(&handle_claim_device_id(
+            &store,
+            &json_req("POST", "/api/v1/devices/claim-id", r#"{"device_uid":"host-a-0000001","hostname":"A"}"#),
+        ));
+        let g2 = parse_resp(&handle_claim_device_id(
+            &store,
+            &json_req("POST", "/api/v1/devices/claim-id", r#"{"device_uid":"host-b-0000002","hostname":"B"}"#),
+        ));
+        let g1_tok = g1.get_str("device_token").unwrap().to_owned();
+        let g2_tok = g2.get_str("device_token").unwrap().to_owned();
+        let g2_pid = g2.get_str("public_id").unwrap().to_owned();
+
+        // Guest 1 requests remote session to Guest 2
+        let req_body = format!(
+            r#"{{"device_uid":"host-a-0000001","device_token":"{g1_tok}","target_public_id":"{g2_pid}"}}"#
+        );
+        let sess_resp = parse_resp(&handle_guest_session_request(
+            &store,
+            &json_req("POST", "/api/v1/sessions/guest-request", &req_body),
+        ));
+        let sid = sess_resp.get_str("session_id").unwrap().to_owned();
+        let sup_tok = sess_resp.get_str("supporter_token").unwrap().to_owned();
+        assert_eq!(sess_resp.get_str("state"), Some("pending"));
+
+        // Guest 2 polls heartbeat and receives pending request with supportee_token
+        let hb_body = format!(r#"{{"device_uid":"host-b-0000002","device_token":"{g2_tok}"}}"#);
+        let hb = parse_resp(&handle_guest_heartbeat(
+            &store,
+            &json_req("POST", "/api/v1/devices/guest-heartbeat", &hb_body),
+        ));
+        let pending = hb.get("pending_sessions").and_then(Json::as_array).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].get_str("session_id"), Some(sid.as_str()));
+        let see_tok = pending[0].get_str("supportee_token").unwrap().to_owned();
+
+        // Wrong token cannot accept
+        let bad_acc = format!(r#"{{"session_id":"{sid}","supportee_token":"bad","accept":true}}"#);
+        assert_eq!(handle_session_respond(&store, &json_req("POST", "/api/v1/sessions/respond", &bad_acc)).status, 403);
+
+        // Guest 2 accepts
+        let ok_acc = format!(r#"{{"session_id":"{sid}","supportee_token":"{see_tok}","accept":true}}"#);
+        let acc_resp = parse_resp(&handle_session_respond(&store, &json_req("POST", "/api/v1/sessions/respond", &ok_acc)));
+        assert_eq!(acc_resp.get_str("state"), Some("active"));
+
+        // Guest 2 uploads frame
+        let mut up_frame = json_req("POST", "/api/v1/sessions/frame", "");
+        up_frame.query.insert("session_id".to_owned(), sid.clone());
+        up_frame.query.insert("token".to_owned(), see_tok.clone());
+        up_frame.query.insert("w".to_owned(), "1280".to_owned());
+        up_frame.query.insert("h".to_owned(), "720".to_owned());
+        up_frame.headers.insert("content-type".to_owned(), "image/jpeg".to_owned());
+        up_frame.body = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0xFF, 0xD9];
+        assert_eq!(handle_session_frame_upload(&store, &up_frame).status, 204);
+
+        // Guest 1 downloads frame
+        let mut dl_frame = json_req("GET", "/api/v1/sessions/frame", "");
+        dl_frame.query.insert("session_id".to_owned(), sid.clone());
+        dl_frame.query.insert("token".to_owned(), sup_tok.clone());
+        dl_frame.query.insert("after_seq".to_owned(), "0".to_owned());
+        let dl_resp = handle_session_frame_download(&store, &dl_frame);
+        assert_eq!(dl_resp.status, 200);
+        assert_eq!(dl_resp.body, up_frame.body);
+
+        // Same after_seq returns 204
+        dl_frame.query.insert("after_seq".to_owned(), "1".to_owned());
+        assert_eq!(handle_session_frame_download(&store, &dl_frame).status, 204);
+
+        // Input push & pop
+        let in_body = format!(
+            r#"{{"session_id":"{sid}","token":"{sup_tok}","events":[{{"type":"move","x":0.5,"y":0.5}}]}}"#
+        );
+        assert_eq!(handle_session_input_push(&store, &json_req("POST", "/api/v1/sessions/input", &in_body)).status, 204);
+        let mut pop_req = json_req("GET", "/api/v1/sessions/input", "");
+        pop_req.query.insert("session_id".to_owned(), sid.clone());
+        pop_req.query.insert("token".to_owned(), see_tok.clone());
+        let popped = parse_resp(&handle_session_input_pop(&store, &pop_req));
+        assert_eq!(popped.get("events").and_then(Json::as_array).unwrap().len(), 1);
+
+        // End session
+        let end_body = format!(r#"{{"session_id":"{sid}","token":"{sup_tok}"}}"#);
+        let ended = parse_resp(&handle_session_end(&store, &json_req("POST", "/api/v1/sessions/end", &end_body)));
+        assert_eq!(ended.get_str("state"), Some("ended"));
 
         let _ = fs::remove_dir_all(&dir);
     }

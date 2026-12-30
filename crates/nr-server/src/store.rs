@@ -9,9 +9,60 @@ use nr_crypto::password::hash_secret;
 use nr_crypto::rand::{random_bytes, random_uuid_v4};
 use nr_crypto::sha256::sha256;
 use nr_proto::json::{self, Json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// In-memory live remote session state (consent, latest screen frame, and input queue).
+/// Kept out of `store.json` so high-frequency streaming never hits disk.
+pub struct LiveSession {
+    pub session_id: String,
+    pub target_public_id: String,
+    pub from_label: String,
+    pub quality: String,
+    pub supporter_token: String,
+    pub supportee_token: String,
+    pub state: String, // "pending" | "active" | "rejected" | "ended"
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub frame_seq: u64,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub frame_content_type: String,
+    pub frame_bytes: Vec<u8>,
+    pub input_queue: VecDeque<Json>,
+}
+
+#[derive(Default)]
+pub struct SessionHub {
+    pub sessions: HashMap<String, LiveSession>,
+}
+
+impl SessionHub {
+    pub fn prune_stale(&mut self, now: u64) {
+        self.sessions.retain(|_, s| {
+            let max_age = if s.state == "active" { 300 } else { 120 };
+            now.saturating_sub(s.updated_at) <= max_age
+        });
+    }
+
+    pub fn pending_for_public_id(&self, public_id: &str) -> Vec<Json> {
+        self.sessions
+            .values()
+            .filter(|s| s.target_public_id == public_id && s.state == "pending")
+            .map(|s| {
+                let mut o = Json::obj();
+                o.set("session_id", Json::from(s.session_id.clone()));
+                o.set("supportee_token", Json::from(s.supportee_token.clone()));
+                o.set("from_label", Json::from(s.from_label.clone()));
+                o.set("quality", Json::from(s.quality.clone()));
+                o.set("created_at", Json::from(s.created_at));
+                o
+            })
+            .collect()
+    }
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -20,6 +71,7 @@ pub struct Store {
     pub jwt_secret: Vec<u8>,
     pub ticket_secret: Vec<u8>,
     pub data: Json,
+    pub hub: Arc<Mutex<SessionHub>>,
 }
 
 impl Store {
@@ -91,6 +143,7 @@ impl Store {
             jwt_secret,
             ticket_secret,
             data,
+            hub: Arc::new(Mutex::new(SessionHub::default())),
         };
         store.ensure_root_admin()?;
         store.save()?;

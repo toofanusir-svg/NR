@@ -3,17 +3,22 @@
 //! Serves a rich RTL Persian desktop UI on a loopback port and launches it
 //! in a standalone browser app window (Edge/Chrome `--app`) when available.
 //! All server API calls are proxied locally via `curl` so HTTPS, self-signed
-//! LAN certificates (when explicitly opted in), and anonymous 12-digit ID
-//! claiming work seamlessly without browser CORS/TLS blocking.
+//! LAN certificates (when explicitly opted in), anonymous 12-digit ID claiming,
+//! live screen sharing, and remote input control work seamlessly without
+//! browser CORS/TLS blocking.
+
+mod desktop;
 
 use nr_core::http::{read_request, HttpResponse};
 use nr_crypto::rand::random_uuid_v4;
 use nr_proto::json::{self, Json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -24,11 +29,21 @@ const DEFAULT_SERVER_URL: &str = match option_env!("NR_DEFAULT_SERVER_URL") {
 };
 
 #[derive(Clone)]
+struct ActiveShare {
+    session_id: String,
+    token: String,
+    stop: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
 struct ClientState {
     config_path: PathBuf,
     cfg: Json,
     presence: String,
     last_error: String,
+    pending_sessions: Vec<Json>,
+    active_share: Option<ActiveShare>,
+    share_status: String,
 }
 
 impl ClientState {
@@ -96,10 +111,7 @@ fn load_or_init_config(path: &PathBuf) -> Json {
         cfg.set("device_uid", Json::from(random_uuid_v4()));
         changed = true;
     }
-    if cfg.get("current_version").is_none() {
-        cfg.set("current_version", Json::from(env!("CARGO_PKG_VERSION")));
-        changed = true;
-    }
+    cfg.set("current_version", Json::from(env!("CARGO_PKG_VERSION")));
     if cfg.get("unattended_enabled").is_none() {
         cfg.set("unattended_enabled", Json::from(false));
         changed = true;
@@ -131,19 +143,22 @@ fn normalize_server_url(raw: &str) -> String {
     }
 }
 
-fn curl_request(
+fn curl_request_bytes(
     method: &str,
     url: &str,
     bearer_token: Option<&str>,
-    body: Option<&str>,
+    content_type: &str,
+    body: Option<&[u8]>,
     allow_insecure_tls: bool,
+    timeout_secs: u32,
 ) -> Result<(u16, Vec<u8>), String> {
+    let timeout_str = timeout_secs.to_string();
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "-L", "--max-time", "12"]);
+    cmd.args(["-sS", "-L", "--max-time", &timeout_str]);
     if allow_insecure_tls {
         cmd.arg("-k");
     }
-    cmd.args(["-X", method, "-H", "Accept: application/json"]);
+    cmd.args(["-X", method, "-H", "Accept: */*"]);
     if let Some(tok) = bearer_token {
         let t = tok.trim();
         if !t.is_empty() {
@@ -151,7 +166,12 @@ fn curl_request(
         }
     }
     if body.is_some() {
-        cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]);
+        cmd.args([
+            "-H",
+            &format!("Content-Type: {content_type}"),
+            "--data-binary",
+            "@-",
+        ]);
         cmd.stdin(Stdio::piped());
     }
     cmd.args(["-w", "\n%{http_code}", url]);
@@ -163,7 +183,7 @@ fn curl_request(
         .map_err(|e| format!("اجرای curl ناموفق بود: {e}"))?;
     if let Some(payload) = body {
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes());
+            let _ = stdin.write_all(payload);
         }
     }
     let output = child
@@ -197,6 +217,61 @@ fn curl_request(
         .parse()
         .map_err(|_| "پاسخ HTTP نامعتبر از سرور دریافت شد.".to_owned())?;
     Ok((status, resp_body.to_vec()))
+}
+
+fn curl_request(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    body: Option<&str>,
+    allow_insecure_tls: bool,
+) -> Result<(u16, Vec<u8>), String> {
+    curl_request_bytes(
+        method,
+        url,
+        bearer_token,
+        "application/json",
+        body.map(|s| s.as_bytes()),
+        allow_insecure_tls,
+        12,
+    )
+}
+
+fn curl_get_with_headers(
+    url: &str,
+    allow_insecure_tls: bool,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-i", "--max-time", "10"]);
+    if allow_insecure_tls {
+        cmd.arg("-k");
+    }
+    cmd.arg(url);
+    let output = cmd.output().map_err(|e| format!("اجرای curl ناموفق بود: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let raw = output.stdout;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "invalid http response".to_owned())?;
+    let header_str = String::from_utf8_lossy(&raw[..sep]);
+    let body = raw[sep + 4..].to_vec();
+    let mut lines = header_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    Ok((status, headers, body))
 }
 
 fn hostname_str() -> String {
@@ -285,10 +360,15 @@ fn send_guest_heartbeat(state: &Arc<Mutex<ClientState>>) {
     payload.set("device_token", Json::from(device_token));
     let url = format!("{server_url}/api/v1/devices/guest-heartbeat");
     match curl_request("POST", &url, None, Some(&payload.to_json_string()), insecure) {
-        Ok((200, _)) => {
+        Ok((200, body)) => {
+            let pending = json::parse(&String::from_utf8_lossy(&body))
+                .ok()
+                .and_then(|j| j.get("pending_sessions").and_then(Json::as_array).map(|a| a.to_vec()))
+                .unwrap_or_default();
             let mut st = state.lock().unwrap();
             st.presence = "live".to_owned();
             st.last_error.clear();
+            st.pending_sessions = pending;
         }
         Ok((404, _)) => {
             let _ = claim_device_id(state);
@@ -299,6 +379,122 @@ fn send_guest_heartbeat(state: &Arc<Mutex<ClientState>>) {
             st.presence = "offline".to_owned();
             st.last_error = e;
         }
+    }
+}
+
+fn start_host_share(state: Arc<Mutex<ClientState>>, session_id: String, supportee_token: String) {
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut st = state.lock().unwrap();
+        if let Some(prev) = st.active_share.take() {
+            prev.stop.store(true, Ordering::Relaxed);
+        }
+        st.active_share = Some(ActiveShare {
+            session_id: session_id.clone(),
+            token: supportee_token.clone(),
+            stop: Arc::clone(&stop),
+        });
+        st.share_status = "در حال اشتراک صفحه...".to_owned();
+        st.pending_sessions
+            .retain(|p| p.get_str("session_id") != Some(&session_id));
+    }
+
+    // Input polling + Win32 injection thread
+    let in_state = Arc::clone(&state);
+    let in_sid = session_id.clone();
+    let in_tok = supportee_token.clone();
+    let in_stop = Arc::clone(&stop);
+    thread::spawn(move || {
+        while !in_stop.load(Ordering::Relaxed) {
+            let (server_url, insecure) = {
+                let st = in_state.lock().unwrap();
+                (st.server_url(), st.allow_insecure_tls())
+            };
+            let url = format!("{server_url}/api/v1/sessions/input?session_id={in_sid}&token={in_tok}");
+            if let Ok((200, body)) = curl_request("GET", &url, None, None, insecure) {
+                if let Ok(j) = json::parse(&String::from_utf8_lossy(&body)) {
+                    let s = j.get_str("state").unwrap_or("active");
+                    if s != "active" {
+                        in_stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    if let Some(events) = j.get("events").and_then(Json::as_array) {
+                        for ev in events {
+                            desktop::inject_input_event(ev);
+                        }
+                    }
+                }
+            } else if let Ok((404, _)) = curl_request("GET", &url, None, None, insecure) {
+                in_stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+    });
+
+    // Screen capture (GDI + GDI+ JPEG) + frame upload thread
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let (server_url, insecure) = {
+                let st = state.lock().unwrap();
+                (st.server_url(), st.allow_insecure_tls())
+            };
+            match desktop::capture_screen_jpeg(1280) {
+                Ok((w, h, jpeg)) => {
+                    let url = format!(
+                        "{server_url}/api/v1/sessions/frame?session_id={session_id}&token={supportee_token}&w={w}&h={h}"
+                    );
+                    match curl_request_bytes("POST", &url, None, "image/jpeg", Some(&jpeg), insecure, 8) {
+                        Ok((204, _)) | Ok((200, _)) => {
+                            let mut st = state.lock().unwrap();
+                            st.share_status = format!("در حال اشتراک زنده ({w}×{h})");
+                        }
+                        Ok((404, _)) | Ok((409, _)) | Ok((403, _)) => {
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let mut st = state.lock().unwrap();
+                            st.share_status = format!("خطا در ارسال فریم: {e}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mut st = state.lock().unwrap();
+                    st.share_status = format!("خطا در تصویربرداری صفحه: {e}");
+                }
+            }
+            thread::sleep(Duration::from_millis(180));
+        }
+        let mut st = state.lock().unwrap();
+        if st
+            .active_share
+            .as_ref()
+            .map(|a| a.session_id == session_id)
+            .unwrap_or(false)
+        {
+            st.active_share = None;
+            st.share_status.clear();
+        }
+    });
+}
+
+fn stop_host_share(state: &Arc<Mutex<ClientState>>) {
+    let info = {
+        let mut st = state.lock().unwrap();
+        st.share_status.clear();
+        st.active_share.take().map(|a| {
+            a.stop.store(true, Ordering::Relaxed);
+            (st.server_url(), st.allow_insecure_tls(), a.session_id, a.token)
+        })
+    };
+    if let Some((server_url, insecure, sid, tok)) = info {
+        let mut body = Json::obj();
+        body.set("session_id", Json::from(sid));
+        body.set("token", Json::from(tok));
+        let url = format!("{server_url}/api/v1/sessions/end");
+        let _ = curl_request("POST", &url, None, Some(&body.to_json_string()), insecure);
     }
 }
 
@@ -337,15 +533,18 @@ fn main() {
         cfg,
         presence: "connecting".to_owned(),
         last_error: String::new(),
+        pending_sessions: Vec::new(),
+        active_share: None,
+        share_status: String::new(),
     }));
     state.lock().unwrap().save();
 
-    // Claim persistent 12-digit ID immediately (no login or admin required)
+    // Claim persistent 12-digit ID immediately (no login or admin required) and poll every 3s
     let init_state = Arc::clone(&state);
     thread::spawn(move || {
         let _ = claim_device_id(&init_state);
         loop {
-            thread::sleep(Duration::from_secs(30));
+            thread::sleep(Duration::from_secs(3));
             send_guest_heartbeat(&init_state);
         }
     });
@@ -356,7 +555,8 @@ fn main() {
     {
         let st = state.lock().unwrap();
         println!(
-            "[nr-client] mode={} server={} ui={ui_url}",
+            "[nr-client] v{} mode={} server={} ui={ui_url}",
+            env!("CARGO_PKG_VERSION"),
             st.mode(),
             st.server_url()
         );
@@ -383,6 +583,9 @@ fn status_json(state: &Arc<Mutex<ClientState>>) -> Json {
     o.set("public_id", Json::from(st.public_id()));
     o.set("presence", Json::from(st.presence.clone()));
     o.set("last_error", Json::from(st.last_error.clone()));
+    o.set("pending_sessions", Json::Array(st.pending_sessions.clone()));
+    o.set("sharing", Json::from(st.active_share.is_some()));
+    o.set("share_status", Json::from(st.share_status.clone()));
     o.set("version", Json::from(env!("CARGO_PKG_VERSION")));
     o
 }
@@ -411,7 +614,7 @@ fn proxy_pass(
 }
 
 fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
-    let Ok(Some(req)) = read_request(&mut stream, 1024 * 1024) else {
+    let Ok(Some(req)) = read_request(&mut stream, 4 * 1024 * 1024) else {
         return;
     };
     let bearer = req.bearer_token().map(|s| s.to_owned());
@@ -470,7 +673,6 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                     Some(req.body_str()),
                 )
             } else {
-                // Guest session request (works without login or admin!)
                 let mut body = json::parse(req.body_str()).unwrap_or_else(|_| Json::obj());
                 let need_claim = state.lock().unwrap().device_token().is_empty();
                 if need_claim {
@@ -490,6 +692,75 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                     Some(&body.to_json_string()),
                 )
             }
+        }
+        ("POST", "/local/session-respond") => match json::parse(req.body_str()) {
+            Ok(b) => {
+                let sid = b.get_str("session_id").unwrap_or("").to_owned();
+                let tok = b.get_str("supportee_token").unwrap_or("").to_owned();
+                let accept = b.get_bool("accept").unwrap_or(false);
+                let resp = proxy_pass(
+                    &state,
+                    "POST",
+                    "/api/v1/sessions/respond",
+                    None,
+                    Some(req.body_str()),
+                );
+                if resp.status == 200 {
+                    if accept && !sid.is_empty() && !tok.is_empty() {
+                        start_host_share(Arc::clone(&state), sid, tok);
+                    } else {
+                        let mut st = state.lock().unwrap();
+                        st.pending_sessions
+                            .retain(|p| p.get_str("session_id") != Some(&sid));
+                    }
+                }
+                resp
+            }
+            Err(_) => HttpResponse::error(400, "INVALID_JSON", "JSON نامعتبر است."),
+        },
+        ("POST", "/local/share-stop") => {
+            stop_host_share(&state);
+            HttpResponse::json(200, &status_json(&state))
+        }
+        ("GET", "/local/session-frame") => {
+            let sid = req.query_param("session_id").unwrap_or("");
+            let tok = req.query_param("token").unwrap_or("");
+            let after_seq = req.query_param("after_seq").unwrap_or("0");
+            let (server_url, insecure) = {
+                let st = state.lock().unwrap();
+                (st.server_url(), st.allow_insecure_tls())
+            };
+            let url = format!(
+                "{server_url}/api/v1/sessions/frame?session_id={sid}&token={tok}&after_seq={after_seq}"
+            );
+            match curl_get_with_headers(&url, insecure) {
+                Ok((code, hdrs, body)) => {
+                    let ctype = hdrs
+                        .get("content-type")
+                        .cloned()
+                        .unwrap_or_else(|| "image/jpeg".to_owned());
+                    let mut out = HttpResponse::new(
+                        code,
+                        nr_core::http::status_reason(code),
+                        &ctype,
+                        body,
+                    );
+                    for k in ["x-nr-state", "x-nr-frame-seq", "x-nr-width", "x-nr-height"] {
+                        if let Some(v) = hdrs.get(k) {
+                            out.headers.push((k.to_owned(), v.clone()));
+                        }
+                    }
+                    out.headers.push(("Cache-Control".to_owned(), "no-store".to_owned()));
+                    out
+                }
+                Err(e) => HttpResponse::error(502, "SERVER_UNREACHABLE", &e),
+            }
+        }
+        ("POST", "/local/session-input") => {
+            proxy_pass(&state, "POST", "/api/v1/sessions/input", None, Some(req.body_str()))
+        }
+        ("POST", "/local/session-end") => {
+            proxy_pass(&state, "POST", "/api/v1/sessions/end", None, Some(req.body_str()))
         }
         ("GET", "/local/users") => {
             proxy_pass(&state, "GET", "/api/v1/users", bearer.as_deref(), None)
@@ -541,19 +812,26 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
     format!(
         r##"<!doctype html>
 <html lang="fa" dir="rtl">
-<head><meta charset="UTF-8"><title>{title}</title>
+<head><meta charset="UTF-8"><title>{title} v{ver}</title>
 <style>
   body {{ margin:0; font-family:system-ui,Tahoma,sans-serif; background:#0b1220; color:#e6edf7; padding:24px; }}
-  .wrap {{ max-width:940px; margin:0 auto; }}
+  .wrap {{ max-width:960px; margin:0 auto; }}
   .card {{ background:#131d31; border:1px solid #24334d; border-radius:14px; padding:18px; margin-bottom:14px; }}
   .row {{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; }}
   .muted {{ color:#93a4be; font-size:13px; }}
   input, select, button {{ font-family:inherit; padding:9px 12px; border-radius:8px; border:1px solid #24334d; background:#0e1729; color:#e6edf7; }}
   button {{ background:#38bdf8; color:#062033; font-weight:700; border:none; cursor:pointer; }}
   button.sec {{ background:#1e2d47; color:#e6edf7; border:1px solid #24334d; }}
+  button.ok {{ background:#22c55e; color:#052e16; }}
+  button.danger {{ background:#ef4444; color:#fff; }}
   .idbox {{ font-size:30px; font-weight:800; letter-spacing:3px; direction:ltr; color:#38bdf8; }}
   .ok {{ color:#86efac; }} .err {{ color:#fca5a5; }} .warn {{ color:#fcd34d; }}
+  .hidden {{ display:none !important; }}
   code {{ direction:ltr; display:inline-block; background:#0b1220; padding:2px 6px; border-radius:6px; }}
+  #viewerModal {{ position:fixed; inset:0; background:#060a14; z-index:999; display:flex; flex-direction:column; }}
+  #viewerBar {{ background:#131d31; border-bottom:1px solid #24334d; padding:10px 16px; display:flex; justify-content:space-between; align-items:center; gap:10px; }}
+  #viewerStage {{ flex:1; overflow:auto; display:flex; align-items:center; justify-content:center; padding:8px; outline:none; }}
+  #remoteScreen {{ max-width:100%; max-height:100%; background:#000; border:1px solid #24334d; user-select:none; cursor:crosshair; }}
 </style></head>
 <body><div class="wrap">
   <div class="row" style="justify-content:space-between;margin-bottom:12px">
@@ -561,6 +839,23 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
     <div class="row">
       <button class="sec" onclick="refreshId()">دریافت / بررسی شناسه</button>
       <button class="sec" onclick="checkUpdate()">بررسی آپدیت</button>
+    </div>
+  </div>
+
+  <div id="incomingBox" class="card hidden" style="border-color:#22c55e;background:#0d2118">
+    <div class="row" style="justify-content:space-between">
+      <div><strong class="ok">درخواست اتصال ریموت دریافت شد!</strong><div id="incomingText" class="muted"></div></div>
+      <div class="row">
+        <button class="ok" onclick="respondIncoming(true)">قبول و اشتراک صفحه</button>
+        <button class="danger" onclick="respondIncoming(false)">رد درخواست</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="sharingBox" class="card hidden" style="border-color:#38bdf8;background:#0c1e33">
+    <div class="row" style="justify-content:space-between">
+      <div><strong style="color:#38bdf8">صفحه شما در حال اشتراک است</strong><div id="sharingText" class="muted"></div></div>
+      <button class="danger" onclick="stopSharing()">قطع اشتراک</button>
     </div>
   </div>
 
@@ -576,11 +871,12 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
     <div id="idErr" class="err" style="margin-top:8px;font-size:13px"></div>
     <hr style="border-color:#24334d;margin:14px 0">
     <div class="row">
-      <input id="cfgServer" style="min-width:250px;direction:ltr" placeholder="https://172.18.102.9" />
+      <input id="cfgServer" style="min-width:260px;direction:ltr" placeholder="https://172.18.102.9" />
       <label class="muted" style="display:flex;gap:6px;align-items:center;cursor:pointer">
         <input id="cfgInsecure" type="checkbox" /> اجازه گواهی TLS خودامضا / IP محلی
       </label>
       <button class="sec" onclick="saveConfig()">ذخیره و اتصال</button>
+      <span id="cfgOut" class="muted" style="font-size:12px"></span>
     </div>
   </div>
 
@@ -593,7 +889,7 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
         <option value="speed_priority">اولویت سرعت</option>
         <option value="quality_priority">اولویت کیفیت</option>
       </select>
-      <select id="zoom"><option>Fit</option><option>100%</option><option>125%</option><option>150%</option><option>200%</option></select>
+      <select id="zoom" onchange="applyZoom()"><option>Fit</option><option>100%</option><option>125%</option><option>150%</option><option>200%</option></select>
       <button onclick="connectPeer()">شروع نشست ریموت</button>
     </div>
     <div id="connOut" class="muted" style="margin-top:10px"></div>
@@ -616,15 +912,48 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
 
   {admin_block}
 </div>
+
+<div id="viewerModal" class="hidden">
+  <div id="viewerBar">
+    <div class="row">
+      <strong id="viewerTitle">نشست ریموت</strong>
+      <span id="viewerStatus" class="warn">در انتظار تأیید دستگاه مقصد...</span>
+    </div>
+    <div class="row">
+      <select id="viewerZoom" onchange="document.getElementById('zoom').value=this.value;applyZoom()">
+        <option>Fit</option><option>100%</option><option>125%</option><option>150%</option><option>200%</option>
+      </select>
+      <button class="danger" onclick="closeViewer()">قطع نشست</button>
+    </div>
+  </div>
+  <div id="viewerStage" tabindex="0">
+    <img id="remoteScreen" class="hidden" draggable="false" alt="Remote Screen" />
+    <div id="viewerWait" class="muted" style="font-size:18px">در انتظار تأیید طرف مقابل برای اشتراک صفحه...</div>
+  </div>
+</div>
+
 <script>
 let TOKEN = '';
+let CFG_INITIALIZED = false;
+let CURRENT_PENDING = null;
+let VIEW_SESSION = null;
+let VIEW_TIMER = null;
+let FRAME_SEQ = 0;
+let LAST_MOVE = 0;
+let INPUT_BUF = [];
+let LAST_OBJ_URL = null;
+
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
 function fmtId(id) {{
   return id ? String(id).replace(/(\d{{3}})(?=\d)/g, '$1 ') : '--- --- --- ---';
 }}
-function renderStatus(s) {{
-  document.getElementById('cfgServer').value = s.server_url || '';
-  document.getElementById('cfgInsecure').checked = !!s.allow_insecure_tls;
+function renderStatus(s, forceConfig) {{
+  // Never overwrite server URL or TLS checkbox while the user is editing them!
+  if (!CFG_INITIALIZED || forceConfig) {{
+    document.getElementById('cfgServer').value = s.server_url || '';
+    document.getElementById('cfgInsecure').checked = !!s.allow_insecure_tls;
+    CFG_INITIALIZED = true;
+  }}
   document.getElementById('headerMeta').textContent = 'نسخه ' + (s.version||'') + ' • سرور: ' + (s.server_url||'');
   if (s.public_id) document.getElementById('myId').textContent = fmtId(s.public_id);
   const badge = document.getElementById('liveBadge');
@@ -632,11 +961,28 @@ function renderStatus(s) {{
   else if (s.presence === 'connecting') {{ badge.className = 'warn'; badge.textContent = 'وضعیت: در حال اتصال...'; }}
   else {{ badge.className = 'err'; badge.textContent = 'وضعیت: آفلاین'; }}
   document.getElementById('idErr').textContent = s.last_error || '';
+
+  const pending = s.pending_sessions || [];
+  if (pending.length > 0 && !s.sharing) {{
+    CURRENT_PENDING = pending[0];
+    document.getElementById('incomingText').textContent = 'از طرف: ' + (CURRENT_PENDING.from_label || 'ناشناس') + ' | Session: ' + (CURRENT_PENDING.session_id||'').slice(0,10);
+    document.getElementById('incomingBox').classList.remove('hidden');
+  }} else {{
+    CURRENT_PENDING = null;
+    document.getElementById('incomingBox').classList.add('hidden');
+  }}
+
+  if (s.sharing) {{
+    document.getElementById('sharingBox').classList.remove('hidden');
+    document.getElementById('sharingText').textContent = s.share_status || 'در حال اشتراک زنده';
+  }} else {{
+    document.getElementById('sharingBox').classList.add('hidden');
+  }}
 }}
 async function loadStatus() {{
   try {{
-    const r = await fetch('/local/status');
-    renderStatus(await r.json());
+    const r = await fetch('/local/status', {{cache:'no-store'}});
+    renderStatus(await r.json(), false);
   }} catch {{}}
 }}
 async function refreshId() {{
@@ -650,18 +996,182 @@ async function refreshId() {{
       document.getElementById('liveBadge').textContent = 'وضعیت: آفلاین';
       return;
     }}
-    renderStatus(d);
+    renderStatus(d, false);
   }} catch (e) {{
     document.getElementById('idErr').textContent = e.message;
   }}
 }}
 async function saveConfig() {{
-  const r = await fetch('/local/save-config', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
-    server_url: document.getElementById('cfgServer').value,
-    allow_insecure_tls: document.getElementById('cfgInsecure').checked
-  }})}});
-  renderStatus(await r.json());
+  const out = document.getElementById('cfgOut');
+  out.className = 'warn'; out.textContent = 'در حال ذخیره...';
+  try {{
+    const r = await fetch('/local/save-config', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      server_url: document.getElementById('cfgServer').value,
+      allow_insecure_tls: document.getElementById('cfgInsecure').checked
+    }})}});
+    const d = await r.json();
+    renderStatus(d, true);
+    out.className = d.presence === 'live' ? 'ok' : 'err';
+    out.textContent = d.presence === 'live' ? 'ذخیره شد و متصل است.' : 'ذخیره شد (اتصال ناموفق)';
+  }} catch (e) {{ out.className = 'err'; out.textContent = e.message; }}
 }}
+async function respondIncoming(accept) {{
+  if (!CURRENT_PENDING) return;
+  const p = CURRENT_PENDING;
+  document.getElementById('incomingBox').classList.add('hidden');
+  try {{
+    await fetch('/local/session-respond', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      session_id: p.session_id, supportee_token: p.supportee_token, accept
+    }})}});
+    loadStatus();
+  }} catch {{}}
+}}
+async function stopSharing() {{
+  await fetch('/local/share-stop', {{method:'POST'}}).catch(()=>{{}});
+  loadStatus();
+}}
+function applyZoom() {{
+  const z = document.getElementById('zoom').value;
+  document.getElementById('viewerZoom').value = z;
+  const img = document.getElementById('remoteScreen');
+  if (z === 'Fit') {{ img.style.maxWidth = '100%'; img.style.maxHeight = '100%'; img.style.width = 'auto'; }}
+  else {{ img.style.maxWidth = 'none'; img.style.maxHeight = 'none'; img.style.width = z; }}
+}}
+async function connectPeer() {{
+  const headers = {{'Content-Type':'application/json'}};
+  if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  connOut.className = 'muted'; connOut.textContent = 'در حال برقراری درخواست نشست...';
+  try {{
+    const r = await fetch('/local/session-request', {{method:'POST', headers, body:JSON.stringify({{target_public_id:peerId.value, quality:quality.value}})}});
+    const d = await r.json();
+    if (!r.ok) {{ connOut.className = 'err'; connOut.textContent = (d.error && d.error.message) || 'خطا'; return; }}
+    connOut.className = 'ok';
+    connOut.textContent = 'تیکت امن نشست صادر شد | Session: ' + d.session_id.slice(0,12);
+    openViewer(d.session_id, d.supporter_token, d.target_public_id);
+  }} catch (e) {{
+    connOut.className = 'err'; connOut.textContent = e.message;
+  }}
+}}
+function openViewer(sid, tok, targetPid) {{
+  VIEW_SESSION = {{ sid, tok, targetPid }};
+  FRAME_SEQ = 0;
+  INPUT_BUF = [];
+  document.getElementById('viewerTitle').textContent = 'اتصال به ' + fmtId(targetPid);
+  document.getElementById('viewerStatus').className = 'warn';
+  document.getElementById('viewerStatus').textContent = 'در انتظار تأیید دستگاه مقصد...';
+  document.getElementById('remoteScreen').classList.add('hidden');
+  document.getElementById('viewerWait').classList.remove('hidden');
+  document.getElementById('viewerWait').textContent = 'در انتظار تأیید طرف مقابل برای اشتراک صفحه...';
+  document.getElementById('viewerModal').classList.remove('hidden');
+  applyZoom();
+  if (VIEW_TIMER) clearInterval(VIEW_TIMER);
+  pollFrame();
+  VIEW_TIMER = setInterval(pollFrame, 180);
+}}
+let POLLING_FRAME = false;
+async function pollFrame() {{
+  if (!VIEW_SESSION || POLLING_FRAME) return;
+  POLLING_FRAME = true;
+  try {{
+    const url = '/local/session-frame?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok) + '&after_seq=' + FRAME_SEQ;
+    const r = await fetch(url, {{cache:'no-store'}});
+    const st = r.headers.get('x-nr-state') || '';
+    const vs = document.getElementById('viewerStatus');
+    if (r.status === 404 || st === 'ended') {{
+      vs.className = 'err'; vs.textContent = 'نشست پایان یافت.';
+      document.getElementById('viewerWait').textContent = 'نشست توسط طرف مقابل قطع شد.';
+      clearInterval(VIEW_TIMER); VIEW_TIMER = null; return;
+    }}
+    if (st === 'rejected') {{
+      vs.className = 'err'; vs.textContent = 'درخواست توسط طرف مقابل رد شد.';
+      document.getElementById('viewerWait').textContent = 'طرف مقابل درخواست اشتراک صفحه را رد کرد.';
+      clearInterval(VIEW_TIMER); VIEW_TIMER = null; return;
+    }}
+    if (st === 'active') {{
+      vs.className = 'ok'; vs.textContent = 'متصل (زنده)';
+    }}
+    if (r.status === 200) {{
+      const seq = parseInt(r.headers.get('x-nr-frame-seq') || '0', 10);
+      if (seq > FRAME_SEQ) FRAME_SEQ = seq;
+      const blob = await r.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const img = document.getElementById('remoteScreen');
+      img.onload = () => {{ if (LAST_OBJ_URL) URL.revokeObjectURL(LAST_OBJ_URL); LAST_OBJ_URL = objUrl; }};
+      img.src = objUrl;
+      img.classList.remove('hidden');
+      document.getElementById('viewerWait').classList.add('hidden');
+    }}
+  }} catch {{}}
+  finally {{ POLLING_FRAME = false; }}
+}}
+async function closeViewer() {{
+  if (VIEW_TIMER) {{ clearInterval(VIEW_TIMER); VIEW_TIMER = null; }}
+  if (VIEW_SESSION) {{
+    await fetch('/local/session-end', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok
+    }})}}).catch(()=>{{}});
+    VIEW_SESSION = null;
+  }}
+  document.getElementById('viewerModal').classList.add('hidden');
+}}
+function queueInput(ev) {{
+  if (!VIEW_SESSION) return;
+  INPUT_BUF.push(ev);
+  flushInput();
+}}
+let FLUSHING_INPUT = false;
+async function flushInput() {{
+  if (!VIEW_SESSION || FLUSHING_INPUT || INPUT_BUF.length === 0) return;
+  FLUSHING_INPUT = true;
+  const events = INPUT_BUF.splice(0, 30);
+  try {{
+    await fetch('/local/session-input', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok, events
+    }})}});
+  }} catch {{}}
+  finally {{ FLUSHING_INPUT = false; if (INPUT_BUF.length > 0) setTimeout(flushInput, 40); }}
+}}
+function imgNormXY(e) {{
+  const rect = document.getElementById('remoteScreen').getBoundingClientRect();
+  return {{
+    x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+    y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)))
+  }};
+}}
+const rImg = document.getElementById('remoteScreen');
+rImg.addEventListener('mousemove', e => {{
+  const now = Date.now();
+  if (now - LAST_MOVE < 50) return;
+  LAST_MOVE = now;
+  const p = imgNormXY(e);
+  queueInput({{type:'move', x:p.x, y:p.y}});
+}});
+rImg.addEventListener('mousedown', e => {{
+  e.preventDefault();
+  document.getElementById('viewerStage').focus();
+  const p = imgNormXY(e);
+  queueInput({{type:'down', x:p.x, y:p.y, button:e.button}});
+}});
+rImg.addEventListener('mouseup', e => {{
+  const p = imgNormXY(e);
+  queueInput({{type:'up', x:p.x, y:p.y, button:e.button}});
+}});
+rImg.addEventListener('contextmenu', e => e.preventDefault());
+rImg.addEventListener('wheel', e => {{
+  e.preventDefault();
+  queueInput({{type:'wheel', delta: e.deltaY < 0 ? 120 : -120}});
+}}, {{passive:false}});
+const vStage = document.getElementById('viewerStage');
+vStage.addEventListener('keydown', e => {{
+  if (!VIEW_SESSION) return;
+  e.preventDefault();
+  queueInput({{type:'key', vk: e.keyCode || 0, down:true}});
+}});
+vStage.addEventListener('keyup', e => {{
+  if (!VIEW_SESSION) return;
+  queueInput({{type:'key', vk: e.keyCode || 0, down:false}});
+}});
+
 async function login() {{
   authOut.className = 'muted'; authOut.textContent = 'در حال ورود...';
   try {{
@@ -686,19 +1196,6 @@ async function registerAcc() {{
     authOut.className = 'ok'; authOut.textContent = d.message || 'ثبت‌نام انجام شد.';
   }} catch (e) {{ authOut.className = 'err'; authOut.textContent = e.message; }}
 }}
-async function connectPeer() {{
-  const headers = {{'Content-Type':'application/json'}};
-  if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
-  connOut.className = 'muted'; connOut.textContent = 'در حال برقراری درخواست نشست...';
-  try {{
-    const r = await fetch('/local/session-request', {{method:'POST', headers, body:JSON.stringify({{target_public_id:peerId.value, quality:quality.value}})}});
-    const d = await r.json();
-    connOut.className = r.ok ? 'ok' : 'err';
-    connOut.textContent = r.ok ? ('تیکت امن نشست صادر شد | Relay: ' + d.ticket.relay_id + ' | Session: ' + d.ticket.session_id.slice(0,12)) : ((d.error && d.error.message) || 'خطا');
-  }} catch (e) {{
-    connOut.className = 'err'; connOut.textContent = e.message;
-  }}
-}}
 async function loadUsers() {{
   if (!TOKEN) {{ document.getElementById('adminUsers').textContent = 'ابتدا با حساب مدیر وارد شوید.'; return; }}
   const r = await fetch('/local/users', {{headers:{{'Authorization':'Bearer '+TOKEN}}}});
@@ -712,7 +1209,7 @@ async function checkUpdate() {{
   alert(d.update_available ? ('نسخه جدید موجود است: ' + d.latest.version) : 'شما روی آخرین نسخه هستید.');
 }}
 loadStatus();
-setInterval(loadStatus, 5000);
+setInterval(loadStatus, 2500);
 </script></body></html>"##,
         ver = env!("CARGO_PKG_VERSION"),
     )
