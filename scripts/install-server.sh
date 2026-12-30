@@ -22,6 +22,8 @@ while [[ $# -gt 0 ]]; do
     --email) EMAIL="$2"; shift 2 ;;
     --local-only) LOCAL_ONLY=1; shift ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    --server-port) SERVER_PORT="$2"; shift 2 ;;
+    --relay-port) RELAY_PORT="$2"; shift 2 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -62,6 +64,17 @@ chown -R nr:nr "$DATA_DIR"
 
 echo "[5/7] Generating environment secrets and initializing PostgreSQL schema..."
 if [[ ! -f "$CONFIG_DIR/nr.env" ]]; then
+  # Auto-avoid port conflict if another service is already bound to SERVER_PORT
+  if ss -tlnp 2>/dev/null | grep -qE "[:.]${SERVER_PORT}\b"; then
+    echo "[WARN] Port ${SERVER_PORT} is already in use by another process!"
+    for candidate in 18080 18081 8090 9080; do
+      if ! ss -tlnp 2>/dev/null | grep -qE "[:.]${candidate}\b"; then
+        echo "[INFO] Switching NR_SERVER_BIND to free port 127.0.0.1:${candidate}"
+        SERVER_PORT="$candidate"
+        break
+      fi
+    done
+  fi
   TICKET_SECRET="$(openssl rand -hex 32)"
   ROOT_PASS="$(openssl rand -base64 18 | tr -d '/+=')"
   cat > "$CONFIG_DIR/nr.env" <<EOF
@@ -80,8 +93,14 @@ EOF
   echo "============================================================"
   echo " Root Admin Email:    ${EMAIL:-root@nr.local}"
   echo " Root Admin Password: ${ROOT_PASS}"
-  echo " (Saved in $CONFIG_DIR/nr.env — change after first login!)"
+  echo "     (Saved in $CONFIG_DIR/nr.env — change after first login!)"
   echo "============================================================"
+else
+  # Reuse port from existing nr.env if present
+  EXISTING_PORT="$(grep -E '^NR_SERVER_BIND=' "$CONFIG_DIR/nr.env" | head -n1 | awk -F: '{print $NF}' | tr -d '[:space:]' || true)"
+  if [[ -n "$EXISTING_PORT" ]]; then
+    SERVER_PORT="$EXISTING_PORT"
+  fi
 fi
 
 # Initialize PostgreSQL schema (ready for PG-backed deployments)
@@ -150,6 +169,16 @@ if [[ "$LOCAL_ONLY" -eq 0 && -n "$DOMAIN" ]]; then
 fi
 
 sleep 2
-curl -fsS "http://127.0.0.1:${SERVER_PORT}/api/v1/health" && echo ""
-echo "[OK] NR Server & Relay installed successfully!"
+HEALTH_BODY="$(curl -fsS "http://127.0.0.1:${SERVER_PORT}/api/v1/health" 2>/dev/null || true)"
+if echo "$HEALTH_BODY" | grep -q '"service":"nr-server"'; then
+  echo "$HEALTH_BODY"
+  echo "[OK] NR Server & Relay installed and verified on port ${SERVER_PORT}!"
+else
+  echo "[ERROR] Health check on http://127.0.0.1:${SERVER_PORT}/api/v1/health failed!"
+  echo "        Response: ${HEALTH_BODY:-<empty>}"
+  echo "        Check port conflict or logs with:"
+  echo "          sudo ss -tlnp | grep ${SERVER_PORT}"
+  echo "          sudo journalctl -u nr-server -n 30 --no-pager"
+  exit 1
+fi
 echo "     Update later anytime with: sudo ${INSTALL_DIR}/bin/update-server.sh <release.tar.gz> <expected_sha256>"

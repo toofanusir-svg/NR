@@ -9,7 +9,15 @@ set -euo pipefail
 
 INSTALL_DIR="/opt/nr"
 BACKUP_DIR="${INSTALL_DIR}/backup/latest"
-HEALTH_URL="http://127.0.0.1:8080/api/v1/health"
+ENV_FILE="/etc/nr/nr.env"
+SERVER_PORT="8080"
+if [[ -f "$ENV_FILE" ]]; then
+  PARSED_PORT="$(grep -E '^NR_SERVER_BIND=' "$ENV_FILE" | head -n1 | awk -F: '{print $NF}' | tr -d '[:space:]' || true)"
+  if [[ -n "$PARSED_PORT" ]]; then
+    SERVER_PORT="$PARSED_PORT"
+  fi
+fi
+HEALTH_URL="http://127.0.0.1:${SERVER_PORT}/api/v1/health"
 
 rollback() {
   echo "[nr-update] Rolling back to previous server binaries..."
