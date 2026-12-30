@@ -44,6 +44,10 @@ struct ClientState {
     pending_sessions: Vec<Json>,
     active_share: Option<ActiveShare>,
     share_status: String,
+    auth_token: Option<String>,
+    auth_public_id: Option<String>,
+    auth_email: Option<String>,
+    auth_role: Option<String>,
 }
 
 impl ClientState {
@@ -322,6 +326,10 @@ fn claim_device_id(state: &Arc<Mutex<ClientState>>) -> Result<Json, String> {
     payload.set("hostname", Json::from(hostname_str()));
     payload.set("os_name", Json::from(if cfg!(windows) { "Windows" } else { "Linux" }));
     payload.set("client_version", Json::from(env!("CARGO_PKG_VERSION")));
+    let lan_ip = detect_lan_ip(&server_url);
+    if !lan_ip.is_empty() {
+        payload.set("lan_ip", Json::from(lan_ip));
+    }
 
     let url = format!("{server_url}/api/v1/devices/claim-id");
     let res = curl_request("POST", &url, None, Some(&payload.to_json_string()), insecure);
@@ -365,16 +373,93 @@ fn claim_device_id(state: &Arc<Mutex<ClientState>>) -> Result<Json, String> {
     }
 }
 
-fn send_guest_heartbeat(state: &Arc<Mutex<ClientState>>) {
-    let (server_url, insecure, device_uid, device_token) = {
+fn detect_lan_ip(server_url: &str) -> String {
+    let host = server_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if host.is_empty() || host == "127.0.0.1" || host == "localhost" {
+        return String::new();
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect((host, 80)).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                let ip = local.ip().to_string();
+                if !ip.starts_with("127.") && ip != "0.0.0.0" && ip != "::1" {
+                    return ip;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn send_heartbeat(state: &Arc<Mutex<ClientState>>) {
+    let (server_url, insecure, device_uid, device_token, auth_token) = {
         let st = state.lock().unwrap();
         (
             st.server_url(),
             st.allow_insecure_tls(),
             st.device_uid(),
             st.device_token(),
+            st.auth_token.clone(),
         )
     };
+    let lan_ip = detect_lan_ip(&server_url);
+
+    // If logged in as a user/admin account, send authenticated user-heartbeat so the logged-in
+    // account's 12-digit ID stays ONLINE (Live) and receives incoming remote connections!
+    if let Some(tok) = auth_token {
+        let mut payload = Json::obj();
+        payload.set("device_uid", Json::from(device_uid));
+        payload.set("hostname", Json::from(hostname_str()));
+        if !lan_ip.is_empty() {
+            payload.set("lan_ip", Json::from(lan_ip));
+        }
+        let url = format!("{server_url}/api/v1/devices/user-heartbeat");
+        match curl_request("POST", &url, Some(&tok), Some(&payload.to_json_string()), insecure) {
+            Ok((200, body)) => {
+                let parsed = json::parse(&String::from_utf8_lossy(&body)).ok();
+                let pending = parsed
+                    .as_ref()
+                    .and_then(|j| j.get("pending_sessions").and_then(Json::as_array).map(|a| a.to_vec()))
+                    .unwrap_or_default();
+                let pub_id = parsed
+                    .as_ref()
+                    .and_then(|j| j.get_str("public_id"))
+                    .map(|s| s.to_owned())
+                    .filter(|s| !s.is_empty());
+                let mut st = state.lock().unwrap();
+                st.presence = "live".to_owned();
+                st.last_error.clear();
+                st.pending_sessions = pending;
+                if let Some(p) = pub_id {
+                    st.auth_public_id = Some(p);
+                }
+            }
+            Ok((401, _)) => {
+                let mut st = state.lock().unwrap();
+                st.auth_token = None;
+                st.auth_public_id = None;
+                st.auth_email = None;
+                st.auth_role = None;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let mut st = state.lock().unwrap();
+                st.presence = "offline".to_owned();
+                st.last_error = e;
+            }
+        }
+        return;
+    }
+
     if device_token.is_empty() {
         let _ = claim_device_id(state);
         return;
@@ -382,6 +467,9 @@ fn send_guest_heartbeat(state: &Arc<Mutex<ClientState>>) {
     let mut payload = Json::obj();
     payload.set("device_uid", Json::from(device_uid));
     payload.set("device_token", Json::from(device_token));
+    if !lan_ip.is_empty() {
+        payload.set("lan_ip", Json::from(lan_ip));
+    }
     let url = format!("{server_url}/api/v1/devices/guest-heartbeat");
     match curl_request("POST", &url, None, Some(&payload.to_json_string()), insecure) {
         Ok((200, body)) => {
@@ -618,6 +706,10 @@ fn main() {
         pending_sessions: Vec::new(),
         active_share: None,
         share_status: String::new(),
+        auth_token: None,
+        auth_public_id: None,
+        auth_email: None,
+        auth_role: None,
     }));
     state.lock().unwrap().save();
 
@@ -627,7 +719,7 @@ fn main() {
         let _ = claim_device_id(&init_state);
         loop {
             thread::sleep(Duration::from_secs(3));
-            send_guest_heartbeat(&init_state);
+            send_heartbeat(&init_state);
         }
     });
 
@@ -657,12 +749,21 @@ fn main() {
 
 fn status_json(state: &Arc<Mutex<ClientState>>) -> Json {
     let st = state.lock().unwrap();
+    let effective_pid = st
+        .auth_public_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| st.public_id());
     let mut o = Json::obj();
     o.set("mode", Json::from(st.mode()));
     o.set("server_url", Json::from(st.server_url()));
     o.set("allow_insecure_tls", Json::from(st.allow_insecure_tls()));
     o.set("device_uid", Json::from(st.device_uid()));
-    o.set("public_id", Json::from(st.public_id()));
+    o.set("public_id", Json::from(effective_pid));
+    o.set("guest_public_id", Json::from(st.public_id()));
+    o.set("auth_email", Json::from(st.auth_email.clone().unwrap_or_default()));
+    o.set("auth_role", Json::from(st.auth_role.clone().unwrap_or_default()));
+    o.set("logged_in", Json::from(st.auth_token.is_some()));
     o.set("presence", Json::from(st.presence.clone()));
     o.set("last_error", Json::from(st.last_error.clone()));
     o.set("pending_sessions", Json::Array(st.pending_sessions.clone()));
@@ -740,7 +841,55 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
             Err(e) => HttpResponse::error(502, "CLAIM_FAILED", &e),
         },
         ("POST", "/local/login") => {
-            proxy_pass(&state, "POST", "/api/v1/auth/login", None, Some(req.body_str()))
+            let mut body = json::parse(req.body_str()).unwrap_or_else(|_| Json::obj());
+            let (server_url, dev_uid) = {
+                let st = state.lock().unwrap();
+                (st.server_url(), st.device_uid())
+            };
+            body.set("device_uid", Json::from(dev_uid));
+            body.set("hostname", Json::from(hostname_str()));
+            let lan_ip = detect_lan_ip(&server_url);
+            if !lan_ip.is_empty() {
+                body.set("lan_ip", Json::from(lan_ip));
+            }
+            let resp = proxy_pass(&state, "POST", "/api/v1/auth/login", None, Some(&body.to_json_string()));
+            if resp.status == 200 {
+                if let Ok(d) = json::parse(&String::from_utf8_lossy(&resp.body)) {
+                    let mut st = state.lock().unwrap();
+                    st.auth_token = d.get_str("access_token").map(|s| s.to_owned());
+                    st.auth_public_id = d
+                        .get_str("public_id")
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_owned());
+                    st.auth_email = d
+                        .get("account")
+                        .and_then(|a| a.get_str("email"))
+                        .map(|s| s.to_owned());
+                    st.auth_role = d
+                        .get("account")
+                        .and_then(|a| a.get_str("role"))
+                        .map(|s| s.to_owned());
+                    st.presence = "live".to_owned();
+                    st.last_error.clear();
+                    st.pending_sessions.clear();
+                }
+                let hb_state = Arc::clone(&state);
+                thread::spawn(move || send_heartbeat(&hb_state));
+            }
+            resp
+        }
+        ("POST", "/local/logout") => {
+            {
+                let mut st = state.lock().unwrap();
+                st.auth_token = None;
+                st.auth_public_id = None;
+                st.auth_email = None;
+                st.auth_role = None;
+                st.pending_sessions.clear();
+            }
+            let hb_state = Arc::clone(&state);
+            thread::spawn(move || send_heartbeat(&hb_state));
+            HttpResponse::json(200, &status_json(&state))
         }
         ("POST", "/local/register") => {
             proxy_pass(&state, "POST", "/api/v1/auth/register", None, Some(req.body_str()))
@@ -1117,6 +1266,7 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
       <input id="email" type="email" placeholder="ایمیل" style="direction:ltr" />
       <input id="pass" type="password" placeholder="رمز عبور (حداقل ۱۰ کاراکتر برای ثبت‌نام)" />
       <button onclick="login()">ورود</button>
+      <button id="btnLogout" class="sec hidden" onclick="logoutClient()">خروج</button>
     </div>
     <div class="row" style="margin-top:8px">
       <input id="regName" placeholder="نام کامل (برای ثبت‌نام)" />
@@ -1163,9 +1313,10 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
       <h3 style="margin-top:0">اتصال از طریق پروتکل RDP ویندوز</h3>
       <p class="muted">برای اتصال بومی با کیفیت کامل ویندوز، روی دکمه زیر کلیک کنید (لازم است Remote Desktop روی سیستم مقصد فعال و پورت 3389 در دسترس باشد).</p>
       <div class="row" style="justify-content:center;margin:12px 0">
-        <input id="rdpHost" placeholder="IP یا نام میزبان مقصد" style="direction:ltr;min-width:190px" />
-        <input id="rdpPort" value="3389" style="direction:ltr;width:85px" />
+        <input id="rdpHost" placeholder="IP دستگاه مقصد (نه 127.0.0.1)" style="direction:ltr;min-width:210px" />
+        <input id="rdpPort" value="3390" style="direction:ltr;width:85px" title="برای پروکسی محلی 3390 و برای IP شبکه مقصد 3389" />
       </div>
+      <div class="muted" style="font-size:12px;margin-bottom:8px">برای IP شبکه مقصد از پورت <code>3389</code> و برای تانل/پروکسی لوکال از پورت غیرپیش‌فرض مثل <code>3390</code> استفاده کنید تا به خودتان وصل نشود.</div>
       <div class="row" style="justify-content:center">
         <button class="ok" onclick="launchRdp()">اجرای Remote Desktop ویندوز (mstsc.exe)</button>
         <button class="sec" onclick="changeViewerProtocol('video_stream')">بازگشت به استریم ویدیویی</button>
@@ -1342,7 +1493,17 @@ function activateViewerTransport() {{
     document.getElementById('viewerStatus').textContent = 'حالت RDP آماده';
     fetch('/local/session-status?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok), {{cache:'no-store'}})
       .then(r => r.json()).then(d => {{
-        if (d.target_ip) document.getElementById('rdpHost').value = d.target_ip;
+        const ip = (d.target_ip || '').trim();
+        if (ip && ip !== '127.0.0.1' && ip !== '::1' && !ip.startsWith('127.')) {{
+          document.getElementById('rdpHost').value = ip;
+          document.getElementById('rdpPort').value = '3389';
+          document.getElementById('rdpOut').textContent = 'IP واقعی مقصد تشخیص داده شد: ' + ip + ':3389';
+        }} else {{
+          document.getElementById('rdpHost').value = '';
+          document.getElementById('rdpPort').value = '3390';
+          document.getElementById('rdpOut').className = 'warn';
+          document.getElementById('rdpOut').textContent = 'IP مقصد 127.0.0.1 (لوکال) است؛ IP شبکه مقصد را با پورت 3389 یا آدرس پروکسی با پورت 3390 وارد کنید.';
+        }}
       }}).catch(()=>{{}});
   }} else if (VIEW_SESSION.proto === 'video_stream') {{
     pollStreamStatus();
@@ -1582,14 +1743,24 @@ async function login() {{
     TOKEN = d.access_token;
     const role = (d.account && d.account.role) || '';
     if (d.public_id) myId.textContent = fmtId(d.public_id);
-    authOut.className = 'ok'; authOut.textContent = 'ورود موفق بود: ' + ((d.account && d.account.email) || email.value);
+    document.getElementById('btnLogout').classList.remove('hidden');
+    authOut.className = 'ok'; authOut.textContent = 'ورود موفق بود: ' + ((d.account && d.account.email) || email.value) + (d.public_id ? (' | شناسه ثابت: ' + fmtId(d.public_id)) : '');
     if (['admin','reseller','root_admin'].includes(role)) {{
       document.getElementById('adminPanel').classList.remove('hidden');
       loadUsers();
       if (ADMIN_TIMER) clearInterval(ADMIN_TIMER);
       ADMIN_TIMER = setInterval(loadUsers, 4000);
     }}
+    loadStatus();
   }} catch (e) {{ authOut.className = 'err'; authOut.textContent = e.message; }}
+}}
+async function logoutClient() {{
+  TOKEN = '';
+  if (ADMIN_TIMER) {{ clearInterval(ADMIN_TIMER); ADMIN_TIMER = null; }}
+  document.getElementById('btnLogout').classList.add('hidden');
+  authOut.className = 'muted'; authOut.textContent = 'از حساب خارج شدید (حالت مهمان فعال شد).';
+  const r = await fetch('/local/logout', {{method:'POST'}});
+  renderStatus(await r.json(), false);
 }}
 async function registerAcc() {{
   authOut.className = 'muted'; authOut.textContent = 'در حال ثبت‌نام...';

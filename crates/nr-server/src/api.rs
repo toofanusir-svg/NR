@@ -175,6 +175,7 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
 
         ("GET", "/api/v1/devices") => handle_list_devices(store, &account_id, &role),
         ("POST", "/api/v1/devices") => handle_register_device(store, req, &account_id, &role),
+        ("POST", "/api/v1/devices/user-heartbeat") => handle_user_heartbeat(store, req, &account_id),
         ("PUT", p) if p.starts_with("/api/v1/devices/") && p.ends_with("/unattended") => {
             let id = p
                 .trim_start_matches("/api/v1/devices/")
@@ -541,16 +542,27 @@ fn handle_login(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         a.set("last_login_at", Json::from(now));
     }
 
-    let mut tokens = match s.issue_tokens(&acc_id, &role, &req.remote_ip, device_fp) {
+    let mut tokens = match s.issue_tokens(&acc_id, &role, &ip, device_fp) {
         Ok(t) => t,
         Err(_) => return HttpResponse::error(500, "TOKEN_ERROR", "خطا در صدور توکن"),
     };
     let clean_acc = Store::sanitize_account(&acc);
     tokens.set("account", clean_acc);
-    if let Some(u) = s.array("users").iter().find(|u| u.get_str("account_id") == Some(&acc_id)) {
-        tokens.set("public_id", Json::from(u.get_str("public_id").unwrap_or("")));
+    if let Some(u) = s.array("users").iter().find(|u| u.get_str("account_id") == Some(&acc_id)).cloned() {
+        let uid = u.get_str("id").unwrap_or("").to_owned();
+        let pid = u.get_str("public_id").unwrap_or("").to_owned();
+        tokens.set("public_id", Json::from(pid));
+        let dev_ip = effective_device_ip(req, body.get_str("lan_ip"));
+        let dev_uid = body
+            .get_str("device_uid")
+            .map(|x| x.trim())
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_owned())
+            .unwrap_or_else(|| format!("user-{uid}"));
+        let hostname = body.get_str("hostname").unwrap_or("Windows PC").trim().to_owned();
+        upsert_user_device(&mut s, &uid, &dev_uid, &hostname, &dev_ip, now);
     }
-    s.audit(Some(&acc_id), &role, "auth.login_ok", &acc_id, &req.remote_ip, Json::obj());
+    s.audit(Some(&acc_id), &role, "auth.login_ok", &acc_id, &ip, Json::obj());
     let _ = s.save();
     HttpResponse::json(200, &tokens)
 }
@@ -2118,6 +2130,117 @@ fn handle_list_devices(store: &SharedStore, actor_id: &str, role: &str) -> HttpR
     HttpResponse::json(200, &out)
 }
 
+fn is_loopback_ip(ip: &str) -> bool {
+    let t = ip.trim();
+    t.is_empty() || t == "127.0.0.1" || t == "::1" || t == "localhost" || t.starts_with("127.")
+}
+
+fn is_valid_ip_str(ip: &str) -> bool {
+    let t = ip.trim();
+    !t.is_empty() && t.len() <= 64 && t.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':'))
+}
+
+fn effective_device_ip(req: &HttpRequest, body_lan_ip: Option<&str>) -> String {
+    let real = client_ip(req);
+    if is_loopback_ip(&real) {
+        if let Some(lan) = body_lan_ip.map(|s| s.trim()) {
+            if is_valid_ip_str(lan) && !is_loopback_ip(lan) {
+                return lan.to_owned();
+            }
+        }
+    }
+    real
+}
+
+fn upsert_user_device(
+    s: &mut Store,
+    user_id: &str,
+    device_uid: &str,
+    hostname: &str,
+    ip: &str,
+    now: u64,
+) {
+    let mut found = false;
+    for d in s.array_mut("devices") {
+        if d.get_str("user_id") == Some(user_id)
+            && (d.get_str("device_uid") == Some(device_uid) || device_uid.starts_with("user-"))
+        {
+            d.set("last_seen_at", Json::from(now));
+            if !ip.is_empty() {
+                d.set("last_ip", Json::from(ip));
+            }
+            if !hostname.is_empty() {
+                d.set("display_name", Json::from(hostname));
+            }
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        let mut dev = Json::obj();
+        dev.set("id", Json::from(random_uuid_v4()));
+        dev.set("user_id", Json::from(user_id));
+        dev.set("device_uid", Json::from(device_uid));
+        dev.set("display_name", Json::from(if hostname.is_empty() { "Windows PC" } else { hostname }));
+        dev.set("os_name", Json::from("Windows"));
+        dev.set("client_version", Json::from(env!("CARGO_PKG_VERSION")));
+        dev.set("unattended_enabled", Json::from(false));
+        dev.set("is_revoked", Json::from(false));
+        dev.set("last_seen_at", Json::from(now));
+        dev.set("last_ip", Json::from(ip));
+        s.push("devices", dev);
+    }
+}
+
+fn handle_user_heartbeat(store: &SharedStore, req: &HttpRequest, actor_id: &str) -> HttpResponse {
+    let body = parse_body(req).unwrap_or_else(|_| Json::obj());
+    let dev_ip = effective_device_ip(req, body.get_str("lan_ip"));
+    let hostname = body.get_str("hostname").unwrap_or("").trim().to_owned();
+    let now = now_unix_secs();
+
+    let mut s = store.lock().unwrap();
+    let Some(user) = s
+        .array("users")
+        .iter()
+        .find(|u| u.get_str("account_id") == Some(actor_id))
+        .cloned()
+    else {
+        // Admin/reseller/root account without a user public_id
+        let mut out = Json::obj();
+        out.set("status", Json::from("live"));
+        out.set("public_id", Json::from(""));
+        out.set("pending_sessions", Json::Array(Vec::new()));
+        return HttpResponse::json(200, &out);
+    };
+    let uid = user.get_str("id").unwrap_or("").to_owned();
+    let public_id = user.get_str("public_id").unwrap_or("").to_owned();
+    let dev_uid = body
+        .get_str("device_uid")
+        .map(|x| x.trim())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.to_owned())
+        .unwrap_or_else(|| format!("user-{uid}"));
+    for u in s.array_mut("users") {
+        if u.get_str("id") == Some(&uid) {
+            u.set("last_activity_at", Json::from(now));
+            break;
+        }
+    }
+    upsert_user_device(&mut s, &uid, &dev_uid, &hostname, &dev_ip, now);
+    let hub = std::sync::Arc::clone(&s.hub);
+    drop(s);
+    let pending = {
+        let mut h = hub.lock().unwrap();
+        h.prune_stale(now);
+        h.pending_for_public_id(&public_id)
+    };
+    let mut out = Json::obj();
+    out.set("status", Json::from("live"));
+    out.set("public_id", Json::from(public_id));
+    out.set("pending_sessions", Json::Array(pending));
+    HttpResponse::json(200, &out)
+}
+
 fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
     let body = match parse_body(req) {
         Ok(b) => b,
@@ -2138,6 +2261,7 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
         .get_str("client_version")
         .unwrap_or(env!("CARGO_PKG_VERSION"))
         .trim();
+    let dev_ip = effective_device_ip(req, body.get_str("lan_ip"));
     let now = now_unix_secs();
 
     let mut s = store.lock().unwrap();
@@ -2174,7 +2298,7 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
         for d in s.array_mut("devices") {
             if d.get_str("device_uid") == Some(device_uid) {
                 d.set("last_seen_at", Json::from(now));
-                d.set("last_ip", Json::from(req.remote_ip.clone()));
+                d.set("last_ip", Json::from(dev_ip.clone()));
                 d.set("client_version", Json::from(client_version));
                 if !hostname.is_empty() {
                     d.set("display_name", Json::from(hostname));
@@ -2194,7 +2318,7 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
             dev.set("unattended_enabled", Json::from(false));
             dev.set("is_revoked", Json::from(false));
             dev.set("last_seen_at", Json::from(now));
-            dev.set("last_ip", Json::from(req.remote_ip.clone()));
+            dev.set("last_ip", Json::from(dev_ip.clone()));
             s.push("devices", dev);
         }
         let _ = s.save();
@@ -2243,10 +2367,10 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
     dev.set("unattended_enabled", Json::from(false));
     dev.set("is_revoked", Json::from(false));
     dev.set("last_seen_at", Json::from(now));
-    dev.set("last_ip", Json::from(req.remote_ip.clone()));
+    dev.set("last_ip", Json::from(dev_ip.clone()));
     s.push("devices", dev);
 
-    s.audit(None, "guest", "identity.guest_id_assigned", &public_id, &req.remote_ip, Json::obj());
+    s.audit(None, "guest", "identity.guest_id_assigned", &public_id, &dev_ip, Json::obj());
     let _ = s.save();
 
     let mut out = Json::obj();
@@ -2297,10 +2421,11 @@ fn handle_guest_heartbeat(store: &SharedStore, req: &HttpRequest) -> HttpRespons
             break;
         }
     }
+    let dev_ip = effective_device_ip(req, body.get_str("lan_ip"));
     for d in s.array_mut("devices") {
         if d.get_str("device_uid") == Some(device_uid) {
             d.set("last_seen_at", Json::from(now));
-            d.set("last_ip", Json::from(req.remote_ip.clone()));
+            d.set("last_ip", Json::from(dev_ip.clone()));
             break;
         }
     }
@@ -4946,6 +5071,60 @@ mod tests {
         assert_eq!(handle_delete_admin(&store, "a-1", &root_id, "root_admin", "127.0.0.1").status, 200);
         assert_eq!(parse_resp(&handle_get_user(&store, "u-1", &root_id, "root_admin")).get_str("admin_id"), Some("root"));
         assert_eq!(handle_delete_user(&store, "u-1", &root_id, "root_admin", "127.0.0.1").status, 200);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logged_in_user_heartbeat_presence_and_lan_ip() {
+        let (store, _root_id, dir) = test_store();
+
+        // Seed user 3333 directly
+        let (acc_id, user_id, pid) = ("uacc-3333", "usr-3333", "333333333333");
+        {
+            let mut s = store.lock().unwrap();
+            let mut acc = Json::obj();
+            acc.set("id", Json::from(acc_id));
+            acc.set("role", Json::from("user"));
+            acc.set("full_name", Json::from("User 3333"));
+            acc.set("email", Json::from("3333@3333.com"));
+            acc.set("status", Json::from("active"));
+            s.push("accounts", acc);
+
+            let mut u = Json::obj();
+            u.set("id", Json::from(user_id));
+            u.set("account_id", Json::from(acc_id));
+            u.set("public_id", Json::from(pid));
+            u.set("admin_id", Json::from("root"));
+            u.set("reseller_id", Json::from("root"));
+            u.set("is_active", Json::from(true));
+            s.push("users", u);
+        }
+
+        // Send user-heartbeat with lan_ip from loopback proxy
+        let hb_resp = parse_resp(&handle_user_heartbeat(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/devices/user-heartbeat",
+                r#"{"device_uid":"dev-3333","hostname":"PC-3333","lan_ip":"172.18.102.77"}"#,
+            ),
+            acc_id,
+        ));
+        assert_eq!(hb_resp.get_str("status"), Some("live"));
+        assert_eq!(hb_resp.get_str("public_id"), Some(pid));
+
+        // User 3333 now shows as live AND device last_ip is real LAN IP (NOT 127.0.0.1!)
+        let mut live_req = json_req("GET", "/api/v1/users", "");
+        live_req.query.insert("presence".to_owned(), "live".to_owned());
+        let live_users = parse_resp(&handle_list_users(&store, &live_req, acc_id, "user"));
+        let items = live_users.get("items").and_then(Json::as_array).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get_str("public_id"), Some(pid));
+        assert_eq!(items[0].get_str("presence"), Some("live"));
+
+        let profile = parse_resp(&handle_get_user(&store, user_id, _root_id.as_str(), "root_admin"));
+        assert_eq!(profile.get_str("last_ip"), Some("172.18.102.77"));
 
         let _ = fs::remove_dir_all(&dir);
     }
