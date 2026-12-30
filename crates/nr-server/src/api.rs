@@ -67,6 +67,7 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         ("POST", "/api/v1/sessions/respond") => return handle_session_respond(store, req),
         ("GET", "/api/v1/sessions/status") => return handle_session_status(store, req),
         ("POST", "/api/v1/sessions/end") => return handle_session_end(store, req),
+        ("POST", "/api/v1/sessions/quality") => return handle_session_quality(store, req),
         ("POST", "/api/v1/sessions/frame") => return handle_session_frame_upload(store, req),
         ("GET", "/api/v1/sessions/frame") => return handle_session_frame_download(store, req),
         ("POST", "/api/v1/sessions/input") => return handle_session_input_push(store, req),
@@ -188,6 +189,7 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         ("GET", "/api/v1/updates/releases") => handle_list_releases(store, &role),
         ("POST", "/api/v1/updates/releases") => handle_publish_release(store, req, &account_id, &role),
         ("POST", "/api/v1/updates/upload") => handle_upload_release_file(store, req, &account_id, &role),
+        ("POST", "/api/v1/updates/fetch-github-clients") => handle_fetch_github_clients(store, req, &account_id, &role),
         ("POST", "/api/v1/updates/server/check") => handle_server_update_check(store, &role),
         ("POST", "/api/v1/updates/server/apply") => handle_server_update_apply(store, req, &account_id, &role),
         ("GET", "/api/v1/updates/server/status") => handle_server_update_status(store, &role),
@@ -2309,7 +2311,39 @@ fn handle_session_frame_upload(store: &SharedStore, req: &HttpRequest) -> HttpRe
     sess.frame_height = height;
     sess.frame_seq = sess.frame_seq.saturating_add(1);
     sess.updated_at = now;
-    HttpResponse::no_content()
+    let mut resp = HttpResponse::no_content();
+    resp.headers.push(("X-NR-Quality".to_owned(), sess.quality.clone()));
+    resp
+}
+
+fn handle_session_quality(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let sid = body.get_str("session_id").unwrap_or("").trim();
+    let token = body.get_str("token").unwrap_or("").trim();
+    let quality = body.get_str("quality").unwrap_or("").trim();
+    if !matches!(quality, "speed_priority" | "balanced" | "quality_priority") {
+        return HttpResponse::error(400, "INVALID_QUALITY", "اولویت نامعتبر است.");
+    }
+    let now = now_unix_secs();
+    let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
+    {
+        let mut h = hub.lock().unwrap();
+        let Some(sess) = h.sessions.get_mut(sid) else {
+            return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+        };
+        if !nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes()) {
+            return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+        }
+        sess.quality = quality.to_owned();
+        sess.updated_at = now;
+    }
+    let mut out = Json::obj();
+    out.set("session_id", Json::from(sid));
+    out.set("quality", Json::from(quality));
+    HttpResponse::json(200, &out)
 }
 
 fn handle_session_frame_download(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
@@ -2319,34 +2353,50 @@ fn handle_session_frame_download(store: &SharedStore, req: &HttpRequest) -> Http
         .query_param("after_seq")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let now = now_unix_secs();
+    let wait_ms: u64 = req
+        .query_param("wait_ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .min(1200);
     let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
-    let mut h = hub.lock().unwrap();
-    let Some(sess) = h.sessions.get_mut(sid) else {
-        return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
-    };
-    if !nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes()) {
-        return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+
+    loop {
+        let now = now_unix_secs();
+        {
+            let mut h = hub.lock().unwrap();
+            let Some(sess) = h.sessions.get_mut(sid) else {
+                return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
+            };
+            if !nr_crypto::constant_time_eq(sess.supporter_token.as_bytes(), token.as_bytes()) {
+                return HttpResponse::error(403, "INVALID_SESSION_TOKEN", "توکن نشست نامعتبر است.");
+            }
+            sess.updated_at = now;
+            if !sess.frame_bytes.is_empty() && sess.frame_seq > after_seq {
+                let mut resp = HttpResponse::new(
+                    200,
+                    "OK",
+                    &sess.frame_content_type.clone(),
+                    sess.frame_bytes.clone(),
+                );
+                resp.headers.push(("Cache-Control".to_owned(), "no-store".to_owned()));
+                resp.headers.push(("X-NR-State".to_owned(), sess.state.clone()));
+                resp.headers.push(("X-NR-Frame-Seq".to_owned(), sess.frame_seq.to_string()));
+                resp.headers.push(("X-NR-Width".to_owned(), sess.frame_width.to_string()));
+                resp.headers.push(("X-NR-Height".to_owned(), sess.frame_height.to_string()));
+                resp.headers.push(("X-NR-Quality".to_owned(), sess.quality.clone()));
+                return resp;
+            }
+            if sess.state != "active" || std::time::Instant::now() >= deadline {
+                let mut resp = HttpResponse::no_content();
+                resp.headers.push(("X-NR-State".to_owned(), sess.state.clone()));
+                resp.headers.push(("X-NR-Frame-Seq".to_owned(), sess.frame_seq.to_string()));
+                resp.headers.push(("X-NR-Quality".to_owned(), sess.quality.clone()));
+                return resp;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    sess.updated_at = now;
-    if sess.frame_bytes.is_empty() || sess.frame_seq <= after_seq {
-        let mut resp = HttpResponse::no_content();
-        resp.headers.push(("X-NR-State".to_owned(), sess.state.clone()));
-        resp.headers.push(("X-NR-Frame-Seq".to_owned(), sess.frame_seq.to_string()));
-        return resp;
-    }
-    let mut resp = HttpResponse::new(
-        200,
-        "OK",
-        &sess.frame_content_type.clone(),
-        sess.frame_bytes.clone(),
-    );
-    resp.headers.push(("Cache-Control".to_owned(), "no-store".to_owned()));
-    resp.headers.push(("X-NR-State".to_owned(), sess.state.clone()));
-    resp.headers.push(("X-NR-Frame-Seq".to_owned(), sess.frame_seq.to_string()));
-    resp.headers.push(("X-NR-Width".to_owned(), sess.frame_width.to_string()));
-    resp.headers.push(("X-NR-Height".to_owned(), sess.frame_height.to_string()));
-    resp
 }
 
 fn handle_session_input_push(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
@@ -2385,7 +2435,7 @@ fn handle_session_input_pop(store: &SharedStore, req: &HttpRequest) -> HttpRespo
     let token = req.query_param("token").unwrap_or("");
     let now = now_unix_secs();
     let hub = std::sync::Arc::clone(&store.lock().unwrap().hub);
-    let (state, events) = {
+    let (state, quality, events) = {
         let mut h = hub.lock().unwrap();
         let Some(sess) = h.sessions.get_mut(sid) else {
             return HttpResponse::error(404, "SESSION_NOT_FOUND", "نشست یافت نشد.");
@@ -2395,10 +2445,11 @@ fn handle_session_input_pop(store: &SharedStore, req: &HttpRequest) -> HttpRespo
         }
         sess.updated_at = now;
         let drained: Vec<Json> = sess.input_queue.drain(..).collect();
-        (sess.state.clone(), drained)
+        (sess.state.clone(), sess.quality.clone(), drained)
     };
     let mut out = Json::obj();
     out.set("state", Json::from(state));
+    out.set("quality", Json::from(quality));
     out.set("events", Json::Array(events));
     HttpResponse::json(200, &out)
 }
@@ -3261,6 +3312,184 @@ fn handle_upload_release_file(
     HttpResponse::json(201, &out)
 }
 
+fn prune_old_client_installers(releases_dir: &std::path::Path, prefix: &str, keep_filename: &str) -> Vec<String> {
+    let mut removed = Vec::new();
+    let Ok(rd) = fs::read_dir(releases_dir) else {
+        return removed;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(prefix) && lower.ends_with(".exe") && name != keep_filename {
+            if fs::remove_file(&path).is_ok() {
+                removed.push(name.to_owned());
+            }
+        }
+    }
+    removed
+}
+
+fn download_file_via_curl(url: &str, dest: &std::path::Path, bearer_token: Option<&str>) -> Result<(), String> {
+    let ua = format!("nr-server/{}", env!("CARGO_PKG_VERSION"));
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "120", "-H", &format!("User-Agent: {ua}")]);
+    if let Some(tok) = bearer_token {
+        let t = tok.trim();
+        if !t.is_empty() {
+            cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
+        }
+    }
+    cmd.args(["-o", dest.to_str().ok_or("invalid dest path")?, url]);
+    let out = cmd.output().map_err(|e| format!("اجرای curl ناموفق بود: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            "دانلود فایل از GitHub ناموفق بود.".to_owned()
+        } else {
+            format!("دانلود از GitHub ناموفق بود: {err}")
+        });
+    }
+    Ok(())
+}
+
+fn handle_fetch_github_clients(
+    store: &SharedStore,
+    req: &HttpRequest,
+    actor_id: &str,
+    role: &str,
+) -> HttpResponse {
+    if role != "root_admin" {
+        return HttpResponse::error(403, "FORBIDDEN_SCOPE", "فقط مدیر ارشد مجاز است.");
+    }
+    let repo = std::env::var("NR_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_owned());
+    if !is_valid_github_repo(&repo) {
+        return HttpResponse::error(400, "INVALID_REPO", "مقدار NR_UPDATE_REPO نامعتبر است.");
+    }
+    let gh_token = std::env::var("NR_GITHUB_TOKEN").ok();
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let (code, body) = match fetch_https_json(&api_url, gh_token.as_deref()) {
+        Ok(pair) => pair,
+        Err(e) => return HttpResponse::error(502, "GITHUB_ERROR", &e),
+    };
+    if code != 200 {
+        return HttpResponse::error(
+            502,
+            "GITHUB_RELEASE_NOT_FOUND",
+            &format!("دریافت آخرین Release از GitHub ناموفق بود (HTTP {code})."),
+        );
+    }
+    let rel = match json::parse(&body) {
+        Ok(j) => j,
+        Err(_) => return HttpResponse::error(502, "INVALID_JSON", "پاسخ GitHub نامعتبر است."),
+    };
+    let tag = rel.get_str("tag_name").unwrap_or("").trim().to_owned();
+    let ver = tag.trim_start_matches('v').trim_start_matches('V').to_owned();
+    let assets = rel
+        .get("assets")
+        .and_then(Json::as_array)
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+
+    let releases_dir = {
+        let s = store.lock().unwrap();
+        s.releases_dir.clone()
+    };
+    if let Err(e) = fs::create_dir_all(&releases_dir) {
+        return HttpResponse::error(500, "MKDIR_FAILED", &format!("ایجاد پوشه releases ناموفق بود: {e}"));
+    }
+
+    let mut downloaded = Vec::new();
+    let mut removed_all = Vec::new();
+
+    for (mode, prefix) in [("user", "nr-user-setup-"), ("admin", "nr-admin-setup-")] {
+        let asset_opt = assets.iter().find(|a| {
+            let name = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+            name.starts_with(prefix) && name.ends_with(".exe")
+        });
+        let Some(asset) = asset_opt else {
+            continue;
+        };
+        let filename = asset.get_str("name").unwrap_or("").trim().to_owned();
+        let dl_url = asset
+            .get_str("browser_download_url")
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !is_safe_release_filename(&filename) || !dl_url.starts_with("https://") {
+            continue;
+        }
+        let tmp_path = releases_dir.join(format!("{filename}.tmp"));
+        let dest_path = releases_dir.join(&filename);
+        if let Err(e) = download_file_via_curl(&dl_url, &tmp_path, gh_token.as_deref()) {
+            let _ = fs::remove_file(&tmp_path);
+            return HttpResponse::error(502, "ASSET_DOWNLOAD_FAILED", &e);
+        }
+        let bytes = match fs::read(&tmp_path) {
+            Ok(b) if b.len() >= 2 && b[0] == b'M' && b[1] == b'Z' => b,
+            _ => {
+                let _ = fs::remove_file(&tmp_path);
+                return HttpResponse::error(502, "INVALID_ASSET", "فایل دانلودشده نصاب معتبر ویندوز نیست.");
+            }
+        };
+        let sha = sha256_hex(&bytes);
+        let size = bytes.len() as u64;
+        if dest_path.exists() {
+            let _ = fs::remove_file(&dest_path);
+        }
+        if let Err(e) = fs::rename(&tmp_path, &dest_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return HttpResponse::error(500, "RENAME_FAILED", &format!("ذخیره فایل ناموفق بود: {e}"));
+        }
+        let removed = prune_old_client_installers(&releases_dir, prefix, &filename);
+        removed_all.extend(removed);
+
+        let mut fobj = Json::obj();
+        fobj.set("mode", Json::from(mode));
+        fobj.set("filename", Json::from(filename));
+        fobj.set("size_bytes", Json::from(size));
+        fobj.set("sha256", Json::from(sha));
+        downloaded.push(fobj);
+    }
+
+    if downloaded.is_empty() {
+        return HttpResponse::error(
+            404,
+            "NO_CLIENT_ASSETS",
+            "هیچ فایل نصاب NR-User-Setup-*.exe یا NR-Admin-Setup-*.exe در آخرین Release گیتهاب یافت نشد.",
+        );
+    }
+
+    {
+        let mut s = store.lock().unwrap();
+        s.audit(
+            Some(actor_id),
+            role,
+            "release.fetched_from_github",
+            &tag,
+            &client_ip(req),
+            Json::obj(),
+        );
+        let _ = s.save();
+    }
+
+    let mut out = Json::obj();
+    out.set("tag", Json::from(tag));
+    out.set("version", Json::from(ver));
+    out.set("files", Json::Array(downloaded));
+    out.set("removed_old", Json::Array(removed_all.into_iter().map(Json::from).collect()));
+    HttpResponse::json(200, &out)
+}
+
 fn handle_update_download(store: &SharedStore, filename: &str) -> HttpResponse {
     if filename.contains("..") || filename.contains('/') || filename.contains('\\') || filename.is_empty() {
         return HttpResponse::error(400, "INVALID_FILENAME", "نام فایل نامعتبر است.");
@@ -4012,7 +4241,11 @@ mod tests {
         dl_frame.query.insert("after_seq".to_owned(), "1".to_owned());
         assert_eq!(handle_session_frame_download(&store, &dl_frame).status, 204);
 
-        // Input push & pop
+        // Input push & pop + live quality switching
+        let q_body = format!(r#"{{"session_id":"{sid}","token":"{sup_tok}","quality":"speed_priority"}}"#);
+        let q_resp = parse_resp(&handle_session_quality(&store, &json_req("POST", "/api/v1/sessions/quality", &q_body)));
+        assert_eq!(q_resp.get_str("quality"), Some("speed_priority"));
+
         let in_body = format!(
             r#"{{"session_id":"{sid}","token":"{sup_tok}","events":[{{"type":"move","x":0.5,"y":0.5}}]}}"#
         );
@@ -4022,6 +4255,17 @@ mod tests {
         pop_req.query.insert("token".to_owned(), see_tok.clone());
         let popped = parse_resp(&handle_session_input_pop(&store, &pop_req));
         assert_eq!(popped.get("events").and_then(Json::as_array).unwrap().len(), 1);
+        assert_eq!(popped.get_str("quality"), Some("speed_priority"));
+
+        // Verify prune_old_client_installers deletes old versions and keeps the new one
+        let rel_dir = dir.join("releases");
+        fs::write(rel_dir.join("NR-User-Setup-0.1.0.exe"), b"old").unwrap();
+        fs::write(rel_dir.join("NR-User-Setup-0.2.0.exe"), b"old2").unwrap();
+        fs::write(rel_dir.join("NR-User-Setup-0.4.0.exe"), b"new").unwrap();
+        let removed = prune_old_client_installers(&rel_dir, "nr-user-setup-", "NR-User-Setup-0.4.0.exe");
+        assert_eq!(removed.len(), 2);
+        assert!(rel_dir.join("NR-User-Setup-0.4.0.exe").exists());
+        assert!(!rel_dir.join("NR-User-Setup-0.1.0.exe").exists());
 
         // End session
         let end_body = format!(r#"{{"session_id":"{sid}","token":"{sup_tok}"}}"#);

@@ -1,6 +1,36 @@
-//! Zero-dependency Win32 screen capture (GDI + GDI+ JPEG) and input injection.
+//! Zero-dependency Win32 DPI-aware full virtual desktop capture (GDI + GDI+ JPEG quality)
+//! and matching multi-monitor mouse/keyboard input injection.
 
 use nr_proto::json::Json;
+
+/// Quality profile parameters tuned for real-time speed even on 1 Mbps links.
+#[derive(Clone, Copy, Debug)]
+pub struct QualityProfile {
+    pub max_width: i32,
+    pub jpeg_quality: u32,
+    pub capture_delay_ms: u64,
+}
+
+pub fn profile_for(quality: &str) -> QualityProfile {
+    match quality {
+        "speed_priority" => QualityProfile {
+            max_width: 800,
+            jpeg_quality: 35,
+            capture_delay_ms: 15,
+        },
+        "quality_priority" => QualityProfile {
+            max_width: 1920,
+            jpeg_quality: 82,
+            capture_delay_ms: 60,
+        },
+        _ => QualityProfile {
+            // balanced
+            max_width: 1024,
+            jpeg_quality: 52,
+            capture_delay_ms: 30,
+        },
+    }
+}
 
 #[cfg(windows)]
 mod win {
@@ -25,6 +55,28 @@ mod win {
         data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
     };
 
+    // Standard Windows GDI+ EncoderQuality GUID: {1D5BE4B5-FA4A-452D-9CDD-5DB35105E7EB}
+    const ENCODER_QUALITY: Guid = Guid {
+        data1: 0x1D5B_E4B5,
+        data2: 0xFA4A,
+        data3: 0x452D,
+        data4: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB],
+    };
+
+    #[repr(C)]
+    struct EncoderParameter {
+        guid: Guid,
+        number_of_values: u32,
+        value_type: u32,
+        value: *const c_void,
+    }
+
+    #[repr(C)]
+    struct EncoderParameters {
+        count: u32,
+        parameter: [EncoderParameter; 1],
+    }
+
     #[repr(C)]
     struct GdiplusStartupInput {
         gdiplus_version: u32,
@@ -47,6 +99,7 @@ mod win {
 
     #[link(name = "user32")]
     extern "system" {
+        fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
@@ -116,7 +169,13 @@ mod win {
         fn GlobalSize(hmem: *mut c_void) -> usize;
     }
 
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
     const SRCCOPY: u32 = 0x00CC_0020;
+    const CAPTUREBLT: u32 = 0x4000_0000;
+    const COLORONCOLOR: i32 = 3; // faster than HALFTONE for speed_priority
     const HALFTONE: i32 = 4;
     const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
     const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
@@ -126,10 +185,18 @@ mod win {
     const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const ENCODER_VALUE_TYPE_LONG: u32 = 4;
 
     static GDIP_TOKEN: OnceLock<usize> = OnceLock::new();
 
+    pub fn init_dpi_awareness() {
+        unsafe {
+            let _ = SetProcessDPIAware();
+        }
+    }
+
     fn ensure_gdiplus() -> Result<(), String> {
+        init_dpi_awareness();
         if GDIP_TOKEN.get().is_some() {
             return Ok(());
         }
@@ -148,15 +215,28 @@ mod win {
         Ok(())
     }
 
-    pub fn capture_screen_jpeg(max_width: i32) -> Result<(u32, u32, Vec<u8>), String> {
+    fn virtual_rect() -> (i32, i32, i32, i32) {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw > 0 && vh > 0 {
+                (vx, vy, vw, vh)
+            } else {
+                (0, 0, GetSystemMetrics(0).max(1), GetSystemMetrics(1).max(1))
+            }
+        }
+    }
+
+    pub fn capture_screen_jpeg(max_width: i32, jpeg_quality: u32) -> Result<(u32, u32, Vec<u8>), String> {
         ensure_gdiplus()?;
         unsafe {
-            let src_w = GetSystemMetrics(0);
-            let src_h = GetSystemMetrics(1);
+            let (vx, vy, src_w, src_h) = virtual_rect();
             if src_w <= 0 || src_h <= 0 {
-                return Err("invalid screen dimensions".to_owned());
+                return Err("invalid virtual screen dimensions".to_owned());
             }
-            let (dst_w, dst_h) = if src_w > max_width && max_width > 0 {
+            let (dst_w, dst_h) = if max_width > 0 && src_w > max_width {
                 let scale = max_width as f64 / src_w as f64;
                 (max_width, ((src_h as f64 * scale).round() as i32).max(1))
             } else {
@@ -170,7 +250,8 @@ mod win {
             let hdc_mem = CreateCompatibleDC(hdc_screen);
             let hbm = CreateCompatibleBitmap(hdc_screen, dst_w, dst_h);
             let old = SelectObject(hdc_mem, hbm);
-            SetStretchBltMode(hdc_mem, HALFTONE);
+            let mode = if jpeg_quality <= 45 { COLORONCOLOR } else { HALFTONE };
+            SetStretchBltMode(hdc_mem, mode);
             let ok = StretchBlt(
                 hdc_mem,
                 0,
@@ -178,11 +259,11 @@ mod win {
                 dst_w,
                 dst_h,
                 hdc_screen,
-                0,
-                0,
+                vx,
+                vy,
                 src_w,
                 src_h,
-                SRCCOPY,
+                SRCCOPY | CAPTUREBLT,
             );
             SelectObject(hdc_mem, old);
             DeleteDC(hdc_mem);
@@ -208,7 +289,23 @@ mod win {
                 return Err(format!("CreateStreamOnHGlobal failed: {hr}"));
             }
 
-            let st_save = GdipSaveImageToStream(gp_bitmap, stream, &CLSID_JPEG, ptr::null());
+            let q_val: u32 = jpeg_quality.clamp(15, 95);
+            let enc_params = EncoderParameters {
+                count: 1,
+                parameter: [EncoderParameter {
+                    guid: ENCODER_QUALITY,
+                    number_of_values: 1,
+                    value_type: ENCODER_VALUE_TYPE_LONG,
+                    value: &q_val as *const u32 as *const c_void,
+                }],
+            };
+
+            let st_save = GdipSaveImageToStream(
+                gp_bitmap,
+                stream,
+                &CLSID_JPEG,
+                &enc_params as *const EncoderParameters as *const c_void,
+            );
             let mut jpeg_bytes = Vec::new();
             if st_save == 0 {
                 let mut hglobal: *mut c_void = ptr::null_mut();
@@ -222,7 +319,6 @@ mod win {
                 }
             }
 
-            // Release COM stream (fDeleteOnRelease=1 frees HGLOBAL automatically)
             let com = stream as *mut ComObject;
             ((*(*com).vtbl).release)(stream);
             GdipDisposeImage(gp_bitmap);
@@ -236,14 +332,19 @@ mod win {
     }
 
     pub fn inject_input_event(ev: &Json) {
+        init_dpi_awareness();
         let kind = ev.get_str("type").unwrap_or("");
         unsafe {
-            let sw = GetSystemMetrics(0).max(1) as f64;
-            let sh = GetSystemMetrics(1).max(1) as f64;
+            let (vx, vy, vw, vh) = virtual_rect();
+            let sw = vw.max(1) as f64;
+            let sh = vh.max(1) as f64;
             let get_xy = || -> (i32, i32) {
                 let nx = ev.get_f64("x").unwrap_or(0.0).clamp(0.0, 1.0);
                 let ny = ev.get_f64("y").unwrap_or(0.0).clamp(0.0, 1.0);
-                ((nx * (sw - 1.0)).round() as i32, (ny * (sh - 1.0)).round() as i32)
+                (
+                    vx + (nx * (sw - 1.0)).round() as i32,
+                    vy + (ny * (sh - 1.0)).round() as i32,
+                )
             };
 
             match kind {
@@ -290,10 +391,13 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{capture_screen_jpeg, inject_input_event};
+pub use win::{capture_screen_jpeg, init_dpi_awareness, inject_input_event};
 
 #[cfg(not(windows))]
-pub fn capture_screen_jpeg(_max_width: i32) -> Result<(u32, u32, Vec<u8>), String> {
+pub fn init_dpi_awareness() {}
+
+#[cfg(not(windows))]
+pub fn capture_screen_jpeg(_max_width: i32, _jpeg_quality: u32) -> Result<(u32, u32, Vec<u8>), String> {
     Err("Screen capture is supported on Windows".to_owned())
 }
 

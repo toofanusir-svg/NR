@@ -143,6 +143,28 @@ fn normalize_server_url(raw: &str) -> String {
     }
 }
 
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+fn quick_frame_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 14695981039346656037u64 ^ (bytes.len() as u64);
+    let step = (bytes.len() / 256).max(1);
+    let mut idx = 0;
+    while idx < bytes.len() {
+        h ^= bytes[idx] as u64;
+        h = h.wrapping_mul(1099511628211);
+        idx += step;
+    }
+    h
+}
+
 fn curl_request_bytes(
     method: &str,
     url: &str,
@@ -154,6 +176,7 @@ fn curl_request_bytes(
 ) -> Result<(u16, Vec<u8>), String> {
     let timeout_str = timeout_secs.to_string();
     let mut cmd = Command::new("curl");
+    apply_no_window(&mut cmd);
     cmd.args(["-sS", "-L", "--max-time", &timeout_str]);
     if allow_insecure_tls {
         cmd.arg("-k");
@@ -242,6 +265,7 @@ fn curl_get_with_headers(
     allow_insecure_tls: bool,
 ) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
     let mut cmd = Command::new("curl");
+    apply_no_window(&mut cmd);
     cmd.args(["-sS", "-i", "--max-time", "10"]);
     if allow_insecure_tls {
         cmd.arg("-k");
@@ -382,8 +406,18 @@ fn send_guest_heartbeat(state: &Arc<Mutex<ClientState>>) {
     }
 }
 
-fn start_host_share(state: Arc<Mutex<ClientState>>, session_id: String, supportee_token: String) {
+fn start_host_share(
+    state: Arc<Mutex<ClientState>>,
+    session_id: String,
+    supportee_token: String,
+    initial_quality: String,
+) {
     let stop = Arc::new(AtomicBool::new(false));
+    let quality = Arc::new(Mutex::new(if initial_quality.is_empty() {
+        "balanced".to_owned()
+    } else {
+        initial_quality
+    }));
     {
         let mut st = state.lock().unwrap();
         if let Some(prev) = st.active_share.take() {
@@ -399,11 +433,12 @@ fn start_host_share(state: Arc<Mutex<ClientState>>, session_id: String, supporte
             .retain(|p| p.get_str("session_id") != Some(&session_id));
     }
 
-    // Input polling + Win32 injection thread
+    // Input polling + live quality sync + Win32 virtual-desktop input injection thread
     let in_state = Arc::clone(&state);
     let in_sid = session_id.clone();
     let in_tok = supportee_token.clone();
     let in_stop = Arc::clone(&stop);
+    let in_quality = Arc::clone(&quality);
     thread::spawn(move || {
         while !in_stop.load(Ordering::Relaxed) {
             let (server_url, insecure) = {
@@ -418,6 +453,14 @@ fn start_host_share(state: Arc<Mutex<ClientState>>, session_id: String, supporte
                         in_stop.store(true, Ordering::Relaxed);
                         break;
                     }
+                    if let Some(q) = j.get_str("quality") {
+                        if matches!(q, "speed_priority" | "balanced" | "quality_priority") {
+                            let mut ql = in_quality.lock().unwrap();
+                            if *ql != q {
+                                *ql = q.to_owned();
+                            }
+                        }
+                    }
                     if let Some(events) = j.get("events").and_then(Json::as_array) {
                         for ev in events {
                             desktop::inject_input_event(ev);
@@ -428,26 +471,38 @@ fn start_host_share(state: Arc<Mutex<ClientState>>, session_id: String, supporte
                 in_stop.store(true, Ordering::Relaxed);
                 break;
             }
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(45));
         }
     });
 
-    // Screen capture (GDI + GDI+ JPEG) + frame upload thread
+    // Screen capture (DPI-aware full virtual desktop, GDI+ JPEG quality) + delta-skip upload thread
     thread::spawn(move || {
+        let mut last_hash: u64 = 0;
+        let mut last_quality = String::new();
         while !stop.load(Ordering::Relaxed) {
             let (server_url, insecure) = {
                 let st = state.lock().unwrap();
                 (st.server_url(), st.allow_insecure_tls())
             };
-            match desktop::capture_screen_jpeg(1280) {
+            let q = quality.lock().unwrap().clone();
+            let prof = desktop::profile_for(&q);
+            match desktop::capture_screen_jpeg(prof.max_width, prof.jpeg_quality) {
                 Ok((w, h, jpeg)) => {
+                    let hval = quick_frame_hash(&jpeg);
+                    if hval == last_hash && q == last_quality {
+                        thread::sleep(Duration::from_millis(prof.capture_delay_ms));
+                        continue;
+                    }
+                    let kb = jpeg.len() / 1024;
                     let url = format!(
                         "{server_url}/api/v1/sessions/frame?session_id={session_id}&token={supportee_token}&w={w}&h={h}"
                     );
                     match curl_request_bytes("POST", &url, None, "image/jpeg", Some(&jpeg), insecure, 8) {
                         Ok((204, _)) | Ok((200, _)) => {
+                            last_hash = hval;
+                            last_quality = q.clone();
                             let mut st = state.lock().unwrap();
-                            st.share_status = format!("در حال اشتراک زنده ({w}×{h})");
+                            st.share_status = format!("اشتراک زنده ({w}×{h} • {kb} KB • {q})");
                         }
                         Ok((404, _)) | Ok((409, _)) | Ok((403, _)) => {
                             stop.store(true, Ordering::Relaxed);
@@ -465,7 +520,7 @@ fn start_host_share(state: Arc<Mutex<ClientState>>, session_id: String, supporte
                     st.share_status = format!("خطا در تصویربرداری صفحه: {e}");
                 }
             }
-            thread::sleep(Duration::from_millis(180));
+            thread::sleep(Duration::from_millis(prof.capture_delay_ms));
         }
         let mut st = state.lock().unwrap();
         if st
@@ -499,6 +554,7 @@ fn stop_host_share(state: &Arc<Mutex<ClientState>>) {
 }
 
 fn main() {
+    desktop::init_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
     let cfg_path = config_path();
     let mut cfg = load_or_init_config(&cfg_path);
@@ -710,7 +766,16 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                 );
                 if resp.status == 200 {
                     if accept && !sid.is_empty() && !tok.is_empty() {
-                        start_host_share(Arc::clone(&state), sid, tok);
+                        let initial_q = state
+                            .lock()
+                            .unwrap()
+                            .pending_sessions
+                            .iter()
+                            .find(|p| p.get_str("session_id") == Some(&sid))
+                            .and_then(|p| p.get_str("quality"))
+                            .unwrap_or("balanced")
+                            .to_owned();
+                        start_host_share(Arc::clone(&state), sid, tok, initial_q);
                     } else {
                         let mut st = state.lock().unwrap();
                         st.pending_sessions
@@ -725,6 +790,9 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
             stop_host_share(&state);
             HttpResponse::json(200, &status_json(&state))
         }
+        ("POST", "/local/session-quality") => {
+            proxy_pass(&state, "POST", "/api/v1/sessions/quality", None, Some(req.body_str()))
+        }
         ("GET", "/local/session-frame") => {
             let sid = req.query_param("session_id").unwrap_or("");
             let tok = req.query_param("token").unwrap_or("");
@@ -734,7 +802,7 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                 (st.server_url(), st.allow_insecure_tls())
             };
             let url = format!(
-                "{server_url}/api/v1/sessions/frame?session_id={sid}&token={tok}&after_seq={after_seq}"
+                "{server_url}/api/v1/sessions/frame?session_id={sid}&token={tok}&after_seq={after_seq}&wait_ms=1000"
             );
             match curl_get_with_headers(&url, insecure) {
                 Ok((code, hdrs, body)) => {
@@ -748,7 +816,7 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                         &ctype,
                         body,
                     );
-                    for k in ["x-nr-state", "x-nr-frame-seq", "x-nr-width", "x-nr-height"] {
+                    for k in ["x-nr-state", "x-nr-frame-seq", "x-nr-width", "x-nr-height", "x-nr-quality"] {
                         if let Some(v) = hdrs.get(k) {
                             out.headers.push((k.to_owned(), v.clone()));
                         }
@@ -892,7 +960,7 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
         <option value="speed_priority">اولویت سرعت</option>
         <option value="quality_priority">اولویت کیفیت</option>
       </select>
-      <select id="zoom" onchange="applyZoom()"><option>Fit</option><option>100%</option><option>125%</option><option>150%</option><option>200%</option></select>
+      <select id="zoom" onchange="applyZoom()"><option>Fit</option><option>25%</option><option>50%</option><option>75%</option><option>100%</option><option>125%</option><option>150%</option><option>200%</option></select>
       <button onclick="connectPeer()">شروع نشست ریموت</button>
     </div>
     <div id="connOut" class="muted" style="margin-top:10px"></div>
@@ -925,10 +993,16 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
     <div class="row">
       <strong id="viewerTitle">نشست ریموت</strong>
       <span id="viewerStatus" class="warn">در انتظار تأیید دستگاه مقصد...</span>
+      <span id="viewerStats" class="muted" style="direction:ltr;font-size:12px"></span>
     </div>
     <div class="row">
+      <select id="viewerQuality" onchange="changeViewerQuality(this.value)">
+        <option value="speed_priority">اولویت سرعت (۱ مگابیت)</option>
+        <option value="balanced">متعادل (Balanced)</option>
+        <option value="quality_priority">اولویت کیفیت</option>
+      </select>
       <select id="viewerZoom" onchange="document.getElementById('zoom').value=this.value;applyZoom()">
-        <option>Fit</option><option>100%</option><option>125%</option><option>150%</option><option>200%</option>
+        <option>Fit</option><option>25%</option><option>50%</option><option>75%</option><option>100%</option><option>125%</option><option>150%</option><option>200%</option>
       </select>
       <button class="danger" onclick="closeViewer()">قطع نشست</button>
     </div>
@@ -1063,56 +1137,86 @@ function openViewer(sid, tok, targetPid) {{
   VIEW_SESSION = {{ sid, tok, targetPid }};
   FRAME_SEQ = 0;
   INPUT_BUF = [];
+  window.__fpsCount = 0;
+  window.__fpsTs = Date.now();
+  window.__lastFps = 0;
+  document.getElementById('viewerQuality').value = document.getElementById('quality').value;
   document.getElementById('viewerTitle').textContent = 'اتصال به ' + fmtId(targetPid);
   document.getElementById('viewerStatus').className = 'warn';
   document.getElementById('viewerStatus').textContent = 'در انتظار تأیید دستگاه مقصد...';
+  document.getElementById('viewerStats').textContent = '';
   document.getElementById('remoteScreen').classList.add('hidden');
   document.getElementById('viewerWait').classList.remove('hidden');
   document.getElementById('viewerWait').textContent = 'در انتظار تأیید طرف مقابل برای اشتراک صفحه...';
   document.getElementById('viewerModal').classList.remove('hidden');
   applyZoom();
-  if (VIEW_TIMER) clearInterval(VIEW_TIMER);
-  pollFrame();
-  VIEW_TIMER = setInterval(pollFrame, 180);
+  if (VIEW_TIMER) {{ clearTimeout(VIEW_TIMER); VIEW_TIMER = null; }}
+  pollFrameLoop();
 }}
-let POLLING_FRAME = false;
-async function pollFrame() {{
-  if (!VIEW_SESSION || POLLING_FRAME) return;
-  POLLING_FRAME = true;
+async function changeViewerQuality(q) {{
+  document.getElementById('quality').value = q;
+  if (!VIEW_SESSION) return;
+  try {{
+    await fetch('/local/session-quality', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok, quality: q
+    }})}});
+  }} catch {{}}
+}}
+async function pollFrameLoop() {{
+  if (!VIEW_SESSION) return;
+  const activeSid = VIEW_SESSION.sid;
+  let nextDelay = 10;
   try {{
     const url = '/local/session-frame?session_id=' + encodeURIComponent(VIEW_SESSION.sid) + '&token=' + encodeURIComponent(VIEW_SESSION.tok) + '&after_seq=' + FRAME_SEQ;
     const r = await fetch(url, {{cache:'no-store'}});
+    if (!VIEW_SESSION || VIEW_SESSION.sid !== activeSid) return;
     const st = r.headers.get('x-nr-state') || '';
     const vs = document.getElementById('viewerStatus');
     if (r.status === 404 || st === 'ended') {{
       vs.className = 'err'; vs.textContent = 'نشست پایان یافت.';
       document.getElementById('viewerWait').textContent = 'نشست توسط طرف مقابل قطع شد.';
-      clearInterval(VIEW_TIMER); VIEW_TIMER = null; return;
+      return;
     }}
     if (st === 'rejected') {{
       vs.className = 'err'; vs.textContent = 'درخواست توسط طرف مقابل رد شد.';
       document.getElementById('viewerWait').textContent = 'طرف مقابل درخواست اشتراک صفحه را رد کرد.';
-      clearInterval(VIEW_TIMER); VIEW_TIMER = null; return;
+      return;
     }}
     if (st === 'active') {{
       vs.className = 'ok'; vs.textContent = 'متصل (زنده)';
     }}
     if (r.status === 200) {{
       const seq = parseInt(r.headers.get('x-nr-frame-seq') || '0', 10);
+      const fw = r.headers.get('x-nr-width') || '?';
+      const fh = r.headers.get('x-nr-height') || '?';
+      const fq = r.headers.get('x-nr-quality') || '';
       if (seq > FRAME_SEQ) FRAME_SEQ = seq;
       const blob = await r.blob();
+      window.__fpsCount = (window.__fpsCount || 0) + 1;
+      const now = Date.now();
+      if (now - (window.__fpsTs || now) >= 1000) {{
+        window.__lastFps = window.__fpsCount;
+        window.__fpsCount = 0;
+        window.__fpsTs = now;
+      }}
+      const kb = Math.round(blob.size / 1024);
+      document.getElementById('viewerStats').textContent = fw + 'x' + fh + ' | ' + kb + 'KB | ' + (window.__lastFps||1) + ' FPS' + (fq ? ' | ' + fq : '');
       const objUrl = URL.createObjectURL(blob);
       const img = document.getElementById('remoteScreen');
       img.onload = () => {{ if (LAST_OBJ_URL) URL.revokeObjectURL(LAST_OBJ_URL); LAST_OBJ_URL = objUrl; }};
       img.src = objUrl;
       img.classList.remove('hidden');
       document.getElementById('viewerWait').classList.add('hidden');
+    }} else if (st !== 'active') {{
+      nextDelay = 300;
     }}
-  }} catch {{}}
-  finally {{ POLLING_FRAME = false; }}
+  }} catch {{ nextDelay = 250; }}
+  if (VIEW_SESSION && VIEW_SESSION.sid === activeSid) {{
+    VIEW_TIMER = setTimeout(pollFrameLoop, nextDelay);
+  }}
 }}
 async function closeViewer() {{
-  if (VIEW_TIMER) {{ clearInterval(VIEW_TIMER); VIEW_TIMER = null; }}
+  if (VIEW_TIMER) {{ clearTimeout(VIEW_TIMER); VIEW_TIMER = null; }}
   if (VIEW_SESSION) {{
     await fetch('/local/session-end', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
       session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok
@@ -1148,7 +1252,7 @@ function imgNormXY(e) {{
 const rImg = document.getElementById('remoteScreen');
 rImg.addEventListener('mousemove', e => {{
   const now = Date.now();
-  if (now - LAST_MOVE < 50) return;
+  if (now - LAST_MOVE < 25) return;
   LAST_MOVE = now;
   const p = imgNormXY(e);
   queueInput({{type:'move', x:p.x, y:p.y}});

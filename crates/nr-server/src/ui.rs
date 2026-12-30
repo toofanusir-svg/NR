@@ -154,6 +154,7 @@ pub const ADMIN_PANEL_HTML: &str = r##"<!doctype html>
       <div class="row" style="margin-bottom:10px">
         <input id="uFileInput" type="file" accept=".exe,.zip,.tar.gz,.msi" />
         <button class="sec" id="btnUploadRelease" onclick="uploadReleaseFile()">آپلود فایل نصاب به سرور</button>
+        <button id="btnFetchGhClients" onclick="fetchGithubClients()">دریافت کلاینت‌ها از GitHub (و حذف قبلی‌ها)</button>
         <span id="uUploadOut" style="font-size:13px;color:var(--muted)"></span>
       </div>
       <div class="row">
@@ -691,6 +692,24 @@ async function uploadReleaseFile() {
     out.textContent = e.message;
     toast(e.message);
   } finally { btn.disabled = false; btn.textContent = 'آپلود فایل نصاب به سرور'; }
+}
+async function fetchGithubClients() {
+  const btn = document.getElementById('btnFetchGhClients');
+  const out = document.getElementById('uUploadOut');
+  btn.disabled = true; btn.textContent = 'در حال دریافت از GitHub...';
+  out.style.color = 'var(--warn)'; out.textContent = 'در حال دانلود نصاب‌های جدید از آخرین Release گیتهاب و حذف نسخه‌های قبلی...';
+  try {
+    const d = await api('/api/v1/updates/fetch-github-clients', { method: 'POST' });
+    const names = (d.files || []).map(f => f.filename).join('، ');
+    const removed = (d.removed_old || []).length;
+    out.style.color = 'var(--ok)';
+    out.textContent = 'دریافت شد (' + esc(d.tag) + '): ' + esc(names) + (removed > 0 ? ' — ' + removed + ' فایل قبلی پاک شد.' : '');
+    toast('کلاینت‌های جدید از GitHub دریافت شدند');
+    loadAppDownloads();
+  } catch (e) {
+    out.style.color = 'var(--err)'; out.textContent = e.message;
+    toast(e.message);
+  } finally { btn.disabled = false; btn.textContent = 'دریافت کلاینت‌ها از GitHub (و حذف قبلی‌ها)'; }
 }
 if (TOKEN) boot(); else loadAppDownloads();
 </script>
