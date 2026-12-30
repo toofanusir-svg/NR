@@ -178,9 +178,31 @@ impl Store {
     }
 
     pub fn find_account_by_email(&self, email_lower: &str) -> Option<&Json> {
-        self.array("accounts")
-            .iter()
-            .find(|a| a.get_str("email") == Some(email_lower))
+        let target = email_lower.trim().to_lowercase();
+        if target.is_empty() {
+            return None;
+        }
+        self.array("accounts").iter().find(|a| {
+            a.get_str("email")
+                .map(|e| e.trim().to_lowercase() == target)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Global email uniqueness check across accounts, resellers, and admins.
+    pub fn is_email_taken(&self, email: &str) -> bool {
+        let target = email.trim().to_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        let matches_email = |item: &Json| {
+            item.get_str("email")
+                .map(|e| e.trim().to_lowercase() == target)
+                .unwrap_or(false)
+        };
+        self.array("accounts").iter().any(matches_email)
+            || self.array("resellers").iter().any(matches_email)
+            || self.array("admins").iter().any(matches_email)
     }
 
     pub fn find_account_by_id(&self, id: &str) -> Option<&Json> {

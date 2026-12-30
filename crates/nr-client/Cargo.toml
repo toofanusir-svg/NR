@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 nr-core.workspace = true
+nr-crypto.workspace = true
 nr-proto.workspace = true

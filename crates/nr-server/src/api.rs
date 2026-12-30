@@ -53,6 +53,13 @@ pub fn handle_request(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         return handle_update_download(store, name);
     }
 
+    // Public device ID claim & guest heartbeat (works without login or admin)
+    match (method, path) {
+        ("POST", "/api/v1/devices/claim-id") => return handle_claim_device_id(store, req),
+        ("POST", "/api/v1/devices/guest-heartbeat") => return handle_guest_heartbeat(store, req),
+        _ => {}
+    }
+
     // Auth endpoints
     match (method, path) {
         ("POST", "/api/v1/auth/register") => return handle_register(store, req),
@@ -180,27 +187,32 @@ fn handle_register(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
     let password = body.get_str("password").unwrap_or("");
     let admin_code = body.get_str("admin_security_code").unwrap_or("").trim();
 
-    if full_name.is_empty() || !email.contains('@') || password.len() < 10 || admin_code.is_empty() {
+    if full_name.is_empty() || !email.contains('@') || password.len() < 10 {
         return HttpResponse::error(400, "VALIDATION_ERROR", "فیلدهای ثبت‌نام ناقص یا نامعتبر هستند (رمز حداقل ۱۰ کاراکتر).");
     }
 
     let mut s = store.lock().unwrap();
-    if s.find_account_by_email(&email).is_some() {
-        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
+    if s.is_email_taken(&email) {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
     }
-    let admin_id = match s.find_security_code_owner("admin", admin_code) {
-        Some(id) => id,
-        None => return HttpResponse::error(403, "INVALID_ADMIN_CODE", "کد امنیتی مدیر نامعتبر است."),
-    };
-    let reseller_id = match s
-        .array("admins")
-        .iter()
-        .find(|a| a.get_str("id") == Some(&admin_id) && a.get_bool("is_active").unwrap_or(false))
-        .and_then(|a| a.get_str("reseller_id"))
-        .map(|s| s.to_owned())
-    {
-        Some(r) => r,
-        None => return HttpResponse::error(403, "ADMIN_INACTIVE", "مدیر مربوطه غیرفعال است."),
+    let (admin_id, reseller_id) = if admin_code.is_empty() {
+        ("root".to_owned(), "root".to_owned())
+    } else {
+        let aid = match s.find_security_code_owner("admin", admin_code) {
+            Some(id) => id,
+            None => return HttpResponse::error(403, "INVALID_ADMIN_CODE", "کد امنیتی مدیر نامعتبر است."),
+        };
+        let rid = match s
+            .array("admins")
+            .iter()
+            .find(|a| a.get_str("id") == Some(&aid) && a.get_bool("is_active").unwrap_or(false))
+            .and_then(|a| a.get_str("reseller_id"))
+            .map(|s| s.to_owned())
+        {
+            Some(r) => r,
+            None => return HttpResponse::error(403, "ADMIN_INACTIVE", "مدیر مربوطه غیرفعال است."),
+        };
+        (aid, rid)
     };
 
     let pass_hash = match hash_secret(password) {
@@ -386,6 +398,9 @@ fn handle_login(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
         .unwrap_or("")
         .trim()
         .to_lowercase();
+    if identifier.is_empty() {
+        return HttpResponse::error(400, "VALIDATION_ERROR", "ایمیل الزامی است.");
+    }
     let password = body.get_str("password").unwrap_or("");
     let device_fp = body.get_str("device_fingerprint").unwrap_or("unknown");
     let totp_code = body.get_str("totp_code").unwrap_or("");
@@ -784,8 +799,8 @@ fn handle_create_reseller(store: &SharedStore, req: &HttpRequest, actor_id: &str
     if s.has_display_name("resellers", display_name, None) {
         return HttpResponse::error(409, "NAME_EXISTS", "ریسلر دیگری با این نام قبلاً ثبت شده است.");
     }
-    if s.find_account_by_email(&email).is_some() {
-        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
+    if s.is_email_taken(&email) {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
     }
     let pass_hash = match hash_secret(password) {
         Ok(h) => h,
@@ -1042,8 +1057,8 @@ fn handle_create_admin(store: &SharedStore, req: &HttpRequest, actor_id: &str, r
             return HttpResponse::error(409, "QUOTA_SESSION_LIMIT_REACHED", "مجموع نشست هم‌زمان مدیران از سقف ریسلر بیشتر است.");
         }
     }
-    if s.find_account_by_email(&email).is_some() {
-        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
+    if s.is_email_taken(&email) {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
     }
 
     let pass_hash = match hash_secret(password) {
@@ -1174,9 +1189,22 @@ fn handle_list_users(store: &SharedStore, req: &HttpRequest, actor_id: &str, rol
             let uid = u.get_str("id").unwrap_or("");
             let state = if live_map.contains_key(uid) { "live" } else { "offline" };
             o.set("presence", Json::from(state));
-            if let Some(acc) = u.get_str("account_id").and_then(|aid| s.find_account_by_id(aid)) {
+            if let Some(acc) = u
+                .get_str("account_id")
+                .filter(|aid| !aid.is_empty())
+                .and_then(|aid| s.find_account_by_id(aid))
+            {
                 o.set("full_name", Json::from(acc.get_str("full_name").unwrap_or("")));
                 o.set("email", Json::from(acc.get_str("email").unwrap_or("")));
+            } else if u.get_bool("is_guest").unwrap_or(false) {
+                let host = u.get_str("hostname").unwrap_or("").trim();
+                let label = if host.is_empty() {
+                    "دستگاه مهمان (بدون ورود)".to_owned()
+                } else {
+                    format!("{host} (مهمان)")
+                };
+                o.set("full_name", Json::from(label));
+                o.set("email", Json::from(""));
             }
             let aid = u.get_str("admin_id").unwrap_or("");
             let aname = if aid == "root" {
@@ -1316,8 +1344,8 @@ fn handle_create_user(store: &SharedStore, req: &HttpRequest, actor_id: &str, ro
         }
     };
 
-    if s.find_account_by_email(&email).is_some() {
-        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً ثبت شده است.");
+    if s.is_email_taken(&email) {
+        return HttpResponse::error(409, "EMAIL_EXISTS", "این ایمیل قبلاً در سامانه ثبت شده است.");
     }
     let public_id = match s.allocate_public_id() {
         Ok(pid) => pid,
@@ -1419,6 +1447,200 @@ fn handle_list_devices(store: &SharedStore, actor_id: &str, role: &str) -> HttpR
         .collect();
     let mut out = Json::obj();
     out.set("items", Json::Array(items));
+    HttpResponse::json(200, &out)
+}
+
+fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let device_uid = body.get_str("device_uid").unwrap_or("").trim();
+    if device_uid.len() < 8 || device_uid.len() > 128 {
+        return HttpResponse::error(400, "INVALID_DEVICE_UID", "شناسه دستگاه (device_uid) نامعتبر است.");
+    }
+    let provided_token = body.get_str("device_token").unwrap_or("").trim();
+    let hostname = body
+        .get_str("hostname")
+        .or_else(|| body.get_str("display_name"))
+        .unwrap_or("")
+        .trim();
+    let os_name = body.get_str("os_name").unwrap_or("Windows").trim();
+    let client_version = body
+        .get_str("client_version")
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .trim();
+    let now = now_unix_secs();
+
+    let mut s = store.lock().unwrap();
+    if let Some(existing) = s
+        .array("users")
+        .iter()
+        .find(|u| u.get_str("device_uid") == Some(device_uid))
+        .cloned()
+    {
+        let stored_hash = existing.get_str("device_token_hash").unwrap_or("");
+        if !stored_hash.is_empty() {
+            let provided_hash = Store::hash_key(provided_token);
+            if provided_token.is_empty()
+                || !nr_crypto::constant_time_eq(stored_hash.as_bytes(), provided_hash.as_bytes())
+            {
+                return HttpResponse::error(403, "INVALID_DEVICE_TOKEN", "توکن دستگاه نامعتبر است.");
+            }
+        }
+        let user_id = existing.get_str("id").unwrap_or("").to_owned();
+        let public_id = existing.get_str("public_id").unwrap_or("").to_owned();
+        let admin_id = existing.get_str("admin_id").unwrap_or("root").to_owned();
+        let reseller_id = existing.get_str("reseller_id").unwrap_or("root").to_owned();
+
+        for u in s.array_mut("users") {
+            if u.get_str("id") == Some(&user_id) {
+                u.set("last_activity_at", Json::from(now));
+                if !hostname.is_empty() {
+                    u.set("hostname", Json::from(hostname));
+                }
+                break;
+            }
+        }
+        let mut found_dev = false;
+        for d in s.array_mut("devices") {
+            if d.get_str("device_uid") == Some(device_uid) {
+                d.set("last_seen_at", Json::from(now));
+                d.set("last_ip", Json::from(req.remote_ip.clone()));
+                d.set("client_version", Json::from(client_version));
+                if !hostname.is_empty() {
+                    d.set("display_name", Json::from(hostname));
+                }
+                found_dev = true;
+                break;
+            }
+        }
+        if !found_dev {
+            let mut dev = Json::obj();
+            dev.set("id", Json::from(random_uuid_v4()));
+            dev.set("user_id", Json::from(user_id));
+            dev.set("device_uid", Json::from(device_uid));
+            dev.set("display_name", Json::from(if hostname.is_empty() { "Guest PC" } else { hostname }));
+            dev.set("os_name", Json::from(os_name));
+            dev.set("client_version", Json::from(client_version));
+            dev.set("unattended_enabled", Json::from(false));
+            dev.set("is_revoked", Json::from(false));
+            dev.set("last_seen_at", Json::from(now));
+            dev.set("last_ip", Json::from(req.remote_ip.clone()));
+            s.push("devices", dev);
+        }
+        let _ = s.save();
+
+        let mut out = Json::obj();
+        out.set("public_id", Json::from(public_id));
+        out.set("device_uid", Json::from(device_uid));
+        out.set("admin_id", Json::from(admin_id));
+        out.set("reseller_id", Json::from(reseller_id));
+        out.set("is_guest", Json::from(true));
+        out.set("presence", Json::from("live"));
+        return HttpResponse::json(200, &out);
+    }
+
+    let public_id = match s.allocate_public_id() {
+        Ok(pid) => pid,
+        Err(e) => return HttpResponse::error(500, "ID_ALLOC_FAILED", &e),
+    };
+    let token_raw = random_bytes(24).unwrap_or_else(|_| vec![7u8; 24]);
+    let device_token = hex_encode(&token_raw);
+    let token_hash = Store::hash_key(&device_token);
+
+    let user_id = random_uuid_v4();
+    let mut user = Json::obj();
+    user.set("id", Json::from(user_id.clone()));
+    user.set("account_id", Json::from(""));
+    user.set("public_id", Json::from(public_id.clone()));
+    user.set("admin_id", Json::from("root"));
+    user.set("reseller_id", Json::from("root"));
+    user.set("is_active", Json::from(true));
+    user.set("is_guest", Json::from(true));
+    user.set("device_uid", Json::from(device_uid));
+    user.set("device_token_hash", Json::from(token_hash));
+    user.set("hostname", Json::from(hostname));
+    user.set("last_activity_at", Json::from(now));
+    user.set("created_at", Json::from(now));
+    s.push("users", user);
+
+    let mut dev = Json::obj();
+    dev.set("id", Json::from(random_uuid_v4()));
+    dev.set("user_id", Json::from(user_id));
+    dev.set("device_uid", Json::from(device_uid));
+    dev.set("display_name", Json::from(if hostname.is_empty() { "Guest PC" } else { hostname }));
+    dev.set("os_name", Json::from(os_name));
+    dev.set("client_version", Json::from(client_version));
+    dev.set("unattended_enabled", Json::from(false));
+    dev.set("is_revoked", Json::from(false));
+    dev.set("last_seen_at", Json::from(now));
+    dev.set("last_ip", Json::from(req.remote_ip.clone()));
+    s.push("devices", dev);
+
+    s.audit(None, "guest", "identity.guest_id_assigned", &public_id, &req.remote_ip, Json::obj());
+    let _ = s.save();
+
+    let mut out = Json::obj();
+    out.set("public_id", Json::from(public_id));
+    out.set("device_uid", Json::from(device_uid));
+    out.set("device_token", Json::from(device_token));
+    out.set("admin_id", Json::from("root"));
+    out.set("reseller_id", Json::from("root"));
+    out.set("is_guest", Json::from(true));
+    out.set("presence", Json::from("live"));
+    HttpResponse::json(201, &out)
+}
+
+fn handle_guest_heartbeat(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
+    let body = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let device_uid = body.get_str("device_uid").unwrap_or("").trim();
+    let provided_token = body.get_str("device_token").unwrap_or("").trim();
+    if device_uid.is_empty() || provided_token.is_empty() {
+        return HttpResponse::error(400, "VALIDATION_ERROR", "device_uid و device_token الزامی هستند.");
+    }
+    let now = now_unix_secs();
+    let provided_hash = Store::hash_key(provided_token);
+
+    let mut s = store.lock().unwrap();
+    let user_opt = s
+        .array("users")
+        .iter()
+        .find(|u| u.get_str("device_uid") == Some(device_uid))
+        .cloned();
+    let user = match user_opt {
+        Some(u) => u,
+        None => return HttpResponse::error(404, "DEVICE_NOT_FOUND", "دستگاه یافت نشد."),
+    };
+    let stored_hash = user.get_str("device_token_hash").unwrap_or("");
+    if stored_hash.is_empty()
+        || !nr_crypto::constant_time_eq(stored_hash.as_bytes(), provided_hash.as_bytes())
+    {
+        return HttpResponse::error(403, "INVALID_DEVICE_TOKEN", "توکن دستگاه نامعتبر است.");
+    }
+    let uid = user.get_str("id").unwrap_or("").to_owned();
+    let public_id = user.get_str("public_id").unwrap_or("").to_owned();
+    for u in s.array_mut("users") {
+        if u.get_str("id") == Some(&uid) {
+            u.set("last_activity_at", Json::from(now));
+            break;
+        }
+    }
+    for d in s.array_mut("devices") {
+        if d.get_str("device_uid") == Some(device_uid) {
+            d.set("last_seen_at", Json::from(now));
+            d.set("last_ip", Json::from(req.remote_ip.clone()));
+            break;
+        }
+    }
+    let _ = s.save();
+
+    let mut out = Json::obj();
+    out.set("status", Json::from("live"));
+    out.set("public_id", Json::from(public_id));
     HttpResponse::json(200, &out)
 }
 
@@ -2566,6 +2788,127 @@ mod tests {
         assert_eq!(st1.get_str("state"), Some("queued"));
         assert_eq!(st1.get_str("target_commit"), Some("abcdef1234567"));
         assert_eq!(st1.get_bool("updater_enabled"), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_id_claim_and_global_email_uniqueness() {
+        let (store, root_id, dir) = test_store();
+
+        // Claim 12-digit ID with NO login and NO admin
+        let c1_resp = handle_claim_device_id(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/devices/claim-id",
+                r#"{"device_uid":"29043d82-80a7-4f67-a93d-1a91b5dd1ab4","hostname":"WIN-TEST","os_name":"Windows"}"#,
+            ),
+        );
+        assert_eq!(c1_resp.status, 201);
+        let c1 = parse_resp(&c1_resp);
+        let pid1 = c1.get_str("public_id").unwrap().to_owned();
+        let tok1 = c1.get_str("device_token").unwrap().to_owned();
+        assert_eq!(pid1.len(), 12);
+        assert_eq!(c1.get_str("admin_id"), Some("root"));
+        assert_eq!(c1.get_str("presence"), Some("live"));
+
+        // Re-claim with wrong/missing token is rejected
+        let c_bad = handle_claim_device_id(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/devices/claim-id",
+                r#"{"device_uid":"29043d82-80a7-4f67-a93d-1a91b5dd1ab4","device_token":"wrong"}"#,
+            ),
+        );
+        assert_eq!(c_bad.status, 403);
+
+        // Re-claim with valid token returns same 12-digit ID
+        let c2_body = format!(
+            r#"{{"device_uid":"29043d82-80a7-4f67-a93d-1a91b5dd1ab4","device_token":"{tok1}"}}"#
+        );
+        let c2_resp = handle_claim_device_id(&store, &json_req("POST", "/api/v1/devices/claim-id", &c2_body));
+        assert_eq!(c2_resp.status, 200);
+        assert_eq!(parse_resp(&c2_resp).get_str("public_id"), Some(pid1.as_str()));
+
+        // Guest heartbeat works with valid token and fails with wrong token
+        let hb_ok = handle_guest_heartbeat(&store, &json_req("POST", "/api/v1/devices/guest-heartbeat", &c2_body));
+        assert_eq!(hb_ok.status, 200);
+        let hb_bad = handle_guest_heartbeat(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/devices/guest-heartbeat",
+                r#"{"device_uid":"29043d82-80a7-4f67-a93d-1a91b5dd1ab4","device_token":"nope"}"#,
+            ),
+        );
+        assert_eq!(hb_bad.status, 403);
+
+        // Empty email login never matches guest record
+        let empty_login = handle_login(
+            &store,
+            &json_req("POST", "/api/v1/auth/login", r#"{"identifier":"","password":""}"#),
+        );
+        assert_eq!(empty_login.status, 400);
+
+        // Public register WITHOUT admin_security_code succeeds
+        let reg1 = handle_register(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/auth/register",
+                r#"{"full_name":"NoAdmin User","email":"Unique@Example.COM","password":"StrongPassword123"}"#,
+            ),
+        );
+        assert_eq!(reg1.status, 201);
+
+        // Duplicate email (different case/whitespace) rejected across register, reseller, admin, user
+        let reg_dup = handle_register(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/auth/register",
+                r#"{"full_name":"Dup","email":"  unique@example.com ","password":"StrongPassword123"}"#,
+            ),
+        );
+        assert_eq!(reg_dup.status, 409);
+
+        let res_dup = handle_create_reseller(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/resellers",
+                r#"{"display_name":"ResDup","email":"UNIQUE@example.com","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(res_dup.status, 409);
+
+        let adm_dup = handle_create_admin(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/admins",
+                r#"{"reseller_id":"root","display_name":"AdmDup","email":"unique@example.com","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(adm_dup.status, 409);
+
+        let usr_dup = handle_create_user(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/users",
+                r#"{"admin_id":"root","full_name":"UsrDup","email":"unique@example.com","password":"StrongPassword123"}"#,
+            ),
+            &root_id,
+            "root_admin",
+        );
+        assert_eq!(usr_dup.status, 409);
 
         let _ = fs::remove_dir_all(&dir);
     }

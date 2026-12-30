@@ -2,14 +2,72 @@
 //!
 //! Serves a rich RTL Persian desktop UI on a loopback port and launches it
 //! in a standalone browser app window (Edge/Chrome `--app`) when available.
+//! All server API calls are proxied locally via `curl` so HTTPS, self-signed
+//! LAN certificates (when explicitly opted in), and anonymous 12-digit ID
+//! claiming work seamlessly without browser CORS/TLS blocking.
 
-use nr_core::http::{http_request, read_request, HttpResponse};
+use nr_core::http::{read_request, HttpResponse};
+use nr_crypto::rand::random_uuid_v4;
 use nr_proto::json::{self, Json};
 use std::fs;
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+const DEFAULT_SERVER_URL: &str = match option_env!("NR_DEFAULT_SERVER_URL") {
+    Some(v) => v,
+    None => "https://172.18.102.9",
+};
+
+#[derive(Clone)]
+struct ClientState {
+    config_path: PathBuf,
+    cfg: Json,
+    presence: String,
+    last_error: String,
+}
+
+impl ClientState {
+    fn save(&self) {
+        let tmp = self.config_path.with_extension("json.tmp");
+        if fs::write(&tmp, self.cfg.to_pretty_string()).is_ok() {
+            let _ = fs::remove_file(&self.config_path);
+            let _ = fs::rename(&tmp, &self.config_path);
+        }
+    }
+
+    fn mode(&self) -> String {
+        self.cfg.get_str("mode").unwrap_or("user").to_owned()
+    }
+
+    fn server_url(&self) -> String {
+        self.cfg
+            .get_str("server_url")
+            .unwrap_or(DEFAULT_SERVER_URL)
+            .trim_end_matches('/')
+            .to_owned()
+    }
+
+    fn allow_insecure_tls(&self) -> bool {
+        self.cfg.get_bool("allow_insecure_tls").unwrap_or(false)
+    }
+
+    fn device_uid(&self) -> String {
+        self.cfg.get_str("device_uid").unwrap_or("").to_owned()
+    }
+
+    fn device_token(&self) -> String {
+        self.cfg.get_str("device_token").unwrap_or("").to_owned()
+    }
+
+    fn public_id(&self) -> String {
+        self.cfg.get_str("public_id").unwrap_or("").to_owned()
+    }
+}
 
 fn config_path() -> PathBuf {
     std::env::current_exe()
@@ -19,27 +77,235 @@ fn config_path() -> PathBuf {
         .join("config.json")
 }
 
-fn load_config() -> Json {
-    if let Ok(raw) = fs::read_to_string(config_path()) {
-        if let Ok(j) = json::parse(&raw) {
-            return j;
+fn load_or_init_config(path: &PathBuf) -> Json {
+    let mut cfg = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| json::parse(&raw).ok())
+        .unwrap_or_else(Json::obj);
+    let mut changed = false;
+
+    if cfg.get_str("mode").unwrap_or("").is_empty() {
+        cfg.set("mode", Json::from("user"));
+        changed = true;
+    }
+    if cfg.get_str("server_url").unwrap_or("").is_empty() {
+        cfg.set("server_url", Json::from(DEFAULT_SERVER_URL));
+        changed = true;
+    }
+    if cfg.get_str("device_uid").unwrap_or("").is_empty() {
+        cfg.set("device_uid", Json::from(random_uuid_v4()));
+        changed = true;
+    }
+    if cfg.get("current_version").is_none() {
+        cfg.set("current_version", Json::from(env!("CARGO_PKG_VERSION")));
+        changed = true;
+    }
+    if cfg.get("unattended_enabled").is_none() {
+        cfg.set("unattended_enabled", Json::from(false));
+        changed = true;
+    }
+    if cfg.get("auto_update").is_none() {
+        cfg.set("auto_update", Json::from(true));
+        changed = true;
+    }
+    if cfg.get("allow_insecure_tls").is_none() {
+        cfg.set("allow_insecure_tls", Json::from(false));
+        changed = true;
+    }
+
+    if changed {
+        let _ = fs::write(path, cfg.to_pretty_string());
+    }
+    cfg
+}
+
+fn normalize_server_url(raw: &str) -> String {
+    let t = raw.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return DEFAULT_SERVER_URL.to_owned();
+    }
+    if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_owned()
+    } else {
+        format!("https://{t}")
+    }
+}
+
+fn curl_request(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    body: Option<&str>,
+    allow_insecure_tls: bool,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-L", "--max-time", "12"]);
+    if allow_insecure_tls {
+        cmd.arg("-k");
+    }
+    cmd.args(["-X", method, "-H", "Accept: application/json"]);
+    if let Some(tok) = bearer_token {
+        let t = tok.trim();
+        if !t.is_empty() {
+            cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
         }
     }
-    let mut cfg = Json::obj();
-    cfg.set("mode", Json::from("user"));
-    cfg.set("server_url", Json::from("http://127.0.0.1:8080"));
-    cfg.set("current_version", Json::from(env!("CARGO_PKG_VERSION")));
-    cfg
+    if body.is_some() {
+        cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]);
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.args(["-w", "\n%{http_code}", url]);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("اجرای curl ناموفق بود: {e}"))?;
+    if let Some(payload) = body {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes());
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("خطا در انتظار پاسخ سرور: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if err.contains("SEC_E_WRONG_PRINCIPAL")
+            || err.contains("certificate")
+            || err.contains("SSL")
+            || output.status.code() == Some(60)
+        {
+            return Err("خطای گواهی TLS (نام گواهی با IP/آدرس مطابقت ندارد). از دامنه اصلی استفاده کنید یا گزینه «اجازه گواهی TLS محلی / خودامضا» را فعال کنید.".to_owned());
+        }
+        return Err(if err.is_empty() {
+            "اتصال به سرور ناموفق بود.".to_owned()
+        } else {
+            format!("اتصال به سرور ناموفق بود: {err}")
+        });
+    }
+
+    let raw = output.stdout;
+    let split_pos = raw.iter().rposition(|&b| b == b'\n');
+    let (resp_body, code_bytes) = match split_pos {
+        Some(pos) => (&raw[..pos], &raw[pos + 1..]),
+        None => (&raw[..0], &raw[..]),
+    };
+    let code_str = String::from_utf8_lossy(code_bytes).trim().to_owned();
+    let status: u16 = code_str
+        .parse()
+        .map_err(|_| "پاسخ HTTP نامعتبر از سرور دریافت شد.".to_owned())?;
+    Ok((status, resp_body.to_vec()))
+}
+
+fn hostname_str() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Windows-PC".to_owned())
+}
+
+fn claim_device_id(state: &Arc<Mutex<ClientState>>) -> Result<Json, String> {
+    let (server_url, insecure, device_uid, device_token) = {
+        let st = state.lock().unwrap();
+        (
+            st.server_url(),
+            st.allow_insecure_tls(),
+            st.device_uid(),
+            st.device_token(),
+        )
+    };
+    let mut payload = Json::obj();
+    payload.set("device_uid", Json::from(device_uid));
+    if !device_token.is_empty() {
+        payload.set("device_token", Json::from(device_token));
+    }
+    payload.set("hostname", Json::from(hostname_str()));
+    payload.set("os_name", Json::from(if cfg!(windows) { "Windows" } else { "Linux" }));
+    payload.set("client_version", Json::from(env!("CARGO_PKG_VERSION")));
+
+    let url = format!("{server_url}/api/v1/devices/claim-id");
+    let res = curl_request("POST", &url, None, Some(&payload.to_json_string()), insecure);
+
+    match res {
+        Ok((st_code, body)) => {
+            let parsed = json::parse(&String::from_utf8_lossy(&body))
+                .map_err(|_| format!("پاسخ نامعتبر از سرور (HTTP {st_code})"))?;
+            if st_code == 200 || st_code == 201 {
+                let mut st = state.lock().unwrap();
+                if let Some(pid) = parsed.get_str("public_id") {
+                    st.cfg.set("public_id", Json::from(pid));
+                }
+                if let Some(tok) = parsed.get_str("device_token") {
+                    if !tok.is_empty() {
+                        st.cfg.set("device_token", Json::from(tok));
+                    }
+                }
+                st.presence = "live".to_owned();
+                st.last_error.clear();
+                st.save();
+                Ok(parsed)
+            } else {
+                let msg = parsed
+                    .get("error")
+                    .and_then(|e| e.get_str("message"))
+                    .unwrap_or("دریافت شناسه ۱۲ رقمی ناموفق بود.")
+                    .to_owned();
+                let mut st = state.lock().unwrap();
+                st.presence = "offline".to_owned();
+                st.last_error = msg.clone();
+                Err(msg)
+            }
+        }
+        Err(e) => {
+            let mut st = state.lock().unwrap();
+            st.presence = "offline".to_owned();
+            st.last_error = e.clone();
+            Err(e)
+        }
+    }
+}
+
+fn send_guest_heartbeat(state: &Arc<Mutex<ClientState>>) {
+    let (server_url, insecure, device_uid, device_token) = {
+        let st = state.lock().unwrap();
+        (
+            st.server_url(),
+            st.allow_insecure_tls(),
+            st.device_uid(),
+            st.device_token(),
+        )
+    };
+    if device_token.is_empty() {
+        let _ = claim_device_id(state);
+        return;
+    }
+    let mut payload = Json::obj();
+    payload.set("device_uid", Json::from(device_uid));
+    payload.set("device_token", Json::from(device_token));
+    let url = format!("{server_url}/api/v1/devices/guest-heartbeat");
+    match curl_request("POST", &url, None, Some(&payload.to_json_string()), insecure) {
+        Ok((200, _)) => {
+            let mut st = state.lock().unwrap();
+            st.presence = "live".to_owned();
+            st.last_error.clear();
+        }
+        Ok((404, _)) => {
+            let _ = claim_device_id(state);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let mut st = state.lock().unwrap();
+            st.presence = "offline".to_owned();
+            st.last_error = e;
+        }
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let cfg = load_config();
-    let mut mode = cfg.get_str("mode").unwrap_or("user").to_owned();
-    let mut server_url = cfg
-        .get_str("server_url")
-        .unwrap_or("http://127.0.0.1:8080")
-        .to_owned();
+    let cfg_path = config_path();
+    let mut cfg = load_or_init_config(&cfg_path);
     let mut no_open = false;
 
     let mut i = 1;
@@ -50,12 +316,15 @@ fn main() {
                 return;
             }
             "--mode" if i + 1 < args.len() => {
-                mode = args[i + 1].clone();
+                cfg.set("mode", Json::from(args[i + 1].as_str()));
                 i += 1;
             }
             "--server-url" if i + 1 < args.len() => {
-                server_url = args[i + 1].clone();
+                cfg.set("server_url", Json::from(normalize_server_url(&args[i + 1])));
                 i += 1;
+            }
+            "--allow-insecure-tls" => {
+                cfg.set("allow_insecure_tls", Json::from(true));
             }
             "--no-open" => no_open = true,
             _ => {}
@@ -63,10 +332,35 @@ fn main() {
         i += 1;
     }
 
+    let state = Arc::new(Mutex::new(ClientState {
+        config_path: cfg_path,
+        cfg,
+        presence: "connecting".to_owned(),
+        last_error: String::new(),
+    }));
+    state.lock().unwrap().save();
+
+    // Claim persistent 12-digit ID immediately (no login or admin required)
+    let init_state = Arc::clone(&state);
+    thread::spawn(move || {
+        let _ = claim_device_id(&init_state);
+        loop {
+            thread::sleep(Duration::from_secs(30));
+            send_guest_heartbeat(&init_state);
+        }
+    });
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback UI port");
     let port = listener.local_addr().unwrap().port();
     let ui_url = format!("http://127.0.0.1:{port}/");
-    println!("[nr-client] mode={mode} server={server_url} ui={ui_url}");
+    {
+        let st = state.lock().unwrap();
+        println!(
+            "[nr-client] mode={} server={} ui={ui_url}",
+            st.mode(),
+            st.server_url()
+        );
+    }
 
     if !no_open {
         open_app_window(&ui_url);
@@ -74,35 +368,114 @@ fn main() {
 
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
-        let m = mode.clone();
-        let s = server_url.clone();
-        thread::spawn(move || handle_ui_conn(stream, &m, &s));
+        let st = Arc::clone(&state);
+        thread::spawn(move || handle_ui_conn(stream, st));
     }
 }
 
-fn handle_ui_conn(mut stream: TcpStream, mode: &str, server_url: &str) {
+fn status_json(state: &Arc<Mutex<ClientState>>) -> Json {
+    let st = state.lock().unwrap();
+    let mut o = Json::obj();
+    o.set("mode", Json::from(st.mode()));
+    o.set("server_url", Json::from(st.server_url()));
+    o.set("allow_insecure_tls", Json::from(st.allow_insecure_tls()));
+    o.set("device_uid", Json::from(st.device_uid()));
+    o.set("public_id", Json::from(st.public_id()));
+    o.set("presence", Json::from(st.presence.clone()));
+    o.set("last_error", Json::from(st.last_error.clone()));
+    o.set("version", Json::from(env!("CARGO_PKG_VERSION")));
+    o
+}
+
+fn proxy_pass(
+    state: &Arc<Mutex<ClientState>>,
+    method: &str,
+    api_path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> HttpResponse {
+    let (server_url, insecure) = {
+        let st = state.lock().unwrap();
+        (st.server_url(), st.allow_insecure_tls())
+    };
+    let url = format!("{server_url}{api_path}");
+    match curl_request(method, &url, bearer, body, insecure) {
+        Ok((code, resp_body)) => HttpResponse::new(
+            code,
+            nr_core::http::status_reason(code),
+            "application/json; charset=utf-8",
+            resp_body,
+        ),
+        Err(e) => HttpResponse::error(502, "SERVER_UNREACHABLE", &e),
+    }
+}
+
+fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
     let Ok(Some(req)) = read_request(&mut stream, 1024 * 1024) else {
         return;
     };
-    let resp = match req.path.as_str() {
-        "/" => HttpResponse::html(&build_ui_html(mode, server_url)),
-        "/local/config" => {
-            let mut o = Json::obj();
-            o.set("mode", Json::from(mode));
-            o.set("server_url", Json::from(server_url));
-            o.set("version", Json::from(env!("CARGO_PKG_VERSION")));
-            HttpResponse::json(200, &o)
+    let bearer = req.bearer_token().map(|s| s.to_owned());
+    let resp = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            let (mode, server_url) = {
+                let st = state.lock().unwrap();
+                (st.mode(), st.server_url())
+            };
+            HttpResponse::html(&build_ui_html(&mode, &server_url))
         }
-        "/local/check-update" => {
-            let url = format!(
-                "{}/api/v1/updates/check?target=client&platform=windows-x64&channel=stable&current_version={}",
-                server_url.trim_end_matches('/'),
+        ("GET", "/local/config") | ("GET", "/local/status") => {
+            HttpResponse::json(200, &status_json(&state))
+        }
+        ("POST", "/local/save-config") => match json::parse(req.body_str()) {
+            Ok(b) => {
+                {
+                    let mut st = state.lock().unwrap();
+                    if let Some(su) = b.get_str("server_url") {
+                        st.cfg.set("server_url", Json::from(normalize_server_url(su)));
+                    }
+                    if let Some(ins) = b.get_bool("allow_insecure_tls") {
+                        st.cfg.set("allow_insecure_tls", Json::from(ins));
+                    }
+                    if let Some(m) = b.get_str("mode") {
+                        if matches!(m, "user" | "admin") {
+                            st.cfg.set("mode", Json::from(m));
+                        }
+                    }
+                    st.presence = "connecting".to_owned();
+                    st.last_error.clear();
+                    st.save();
+                }
+                let _ = claim_device_id(&state);
+                HttpResponse::json(200, &status_json(&state))
+            }
+            Err(_) => HttpResponse::error(400, "INVALID_JSON", "JSON نامعتبر است."),
+        },
+        ("POST", "/local/claim-id") => match claim_device_id(&state) {
+            Ok(_) => HttpResponse::json(200, &status_json(&state)),
+            Err(e) => HttpResponse::error(502, "CLAIM_FAILED", &e),
+        },
+        ("POST", "/local/login") => {
+            proxy_pass(&state, "POST", "/api/v1/auth/login", None, Some(req.body_str()))
+        }
+        ("POST", "/local/register") => {
+            proxy_pass(&state, "POST", "/api/v1/auth/register", None, Some(req.body_str()))
+        }
+        ("POST", "/local/session-request") => proxy_pass(
+            &state,
+            "POST",
+            "/api/v1/sessions/request",
+            bearer.as_deref(),
+            Some(req.body_str()),
+        ),
+        ("GET", "/local/users") => {
+            proxy_pass(&state, "GET", "/api/v1/users", bearer.as_deref(), None)
+        }
+        ("GET", "/local/check-update") => {
+            let api_path = format!(
+                "/api/v1/updates/check?target=client&platform=windows-x64&channel=stable&current_version={}",
                 env!("CARGO_PKG_VERSION")
             );
-            match http_request("GET", &url, None, None) {
-                Ok((st, body)) => HttpResponse::new(st, "OK", "application/json; charset=utf-8", body),
-                Err(e) => HttpResponse::error(500, "UPDATE_CHECK_FAILED", &e),
-            }
+            proxy_pass(&state, "GET", &api_path, None, None)
         }
         _ => HttpResponse::error(404, "NOT_FOUND", "یافت نشد"),
     };
@@ -137,7 +510,7 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
         "NR User Client — نرم‌افزار کاربر"
     };
     let admin_block = if mode == "admin" {
-        r#"<div class="card"><h3>ابزارهای مدیریتی (Admin Mode)</h3><p class="muted">مشاهده کاربران زنده، مصرف سهمیه و اتصال مستقیم به دستگاه‌های مجاز.</p><button onclick="loadUsers()">بارگذاری لیست کاربران</button><div id="adminUsers" style="margin-top:10px"></div></div>"#
+        r#"<div class="card"><h3>ابزارهای مدیریتی (Admin Mode)</h3><p class="muted">مشاهده کاربران زنده، دستگاه‌های مهمان و اتصال مستقیم به دستگاه‌ها.</p><button onclick="loadUsers()">بارگذاری لیست کاربران</button><div id="adminUsers" style="margin-top:10px"></div></div>"#
     } else {
         ""
     };
@@ -147,33 +520,46 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
 <head><meta charset="UTF-8"><title>{title}</title>
 <style>
   body {{ margin:0; font-family:system-ui,Tahoma,sans-serif; background:#0b1220; color:#e6edf7; padding:24px; }}
-  .wrap {{ max-width:920px; margin:0 auto; }}
+  .wrap {{ max-width:940px; margin:0 auto; }}
   .card {{ background:#131d31; border:1px solid #24334d; border-radius:14px; padding:18px; margin-bottom:14px; }}
   .row {{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; }}
   .muted {{ color:#93a4be; font-size:13px; }}
   input, select, button {{ font-family:inherit; padding:9px 12px; border-radius:8px; border:1px solid #24334d; background:#0e1729; color:#e6edf7; }}
   button {{ background:#38bdf8; color:#062033; font-weight:700; border:none; cursor:pointer; }}
   button.sec {{ background:#1e2d47; color:#e6edf7; border:1px solid #24334d; }}
-  .idbox {{ font-size:28px; font-weight:800; letter-spacing:3px; direction:ltr; color:#38bdf8; }}
+  .idbox {{ font-size:30px; font-weight:800; letter-spacing:3px; direction:ltr; color:#38bdf8; }}
+  .ok {{ color:#86efac; }} .err {{ color:#fca5a5; }} .warn {{ color:#fcd34d; }}
+  code {{ direction:ltr; display:inline-block; background:#0b1220; padding:2px 6px; border-radius:6px; }}
 </style></head>
 <body><div class="wrap">
   <div class="row" style="justify-content:space-between;margin-bottom:12px">
-    <div><h1 style="margin:0">{title}</h1><div class="muted">نسخه {ver} • سرور: {server_url}</div></div>
-    <button class="sec" onclick="checkUpdate()">بررسی آپدیت</button>
-  </div>
-  <div class="card">
-    <h3>شناسه ثابت ۱۲ رقمی و اتصال</h3>
-    <div class="row" style="justify-content:space-between">
-      <div><div class="muted">شناسه شما (پس از ورود نمایش داده می‌شود)</div><div class="idbox" id="myId">--- --- --- ---</div></div>
-      <div><span id="liveBadge" class="muted">وضعیت: آفلاین</span></div>
+    <div><h1 style="margin:0">{title}</h1><div class="muted" id="headerMeta">نسخه {ver} • سرور: {server_url}</div></div>
+    <div class="row">
+      <button class="sec" onclick="refreshId()">دریافت / بررسی شناسه</button>
+      <button class="sec" onclick="checkUpdate()">بررسی آپدیت</button>
     </div>
+  </div>
+
+  <div class="card">
+    <h3>شناسه ثابت ۱۲ رقمی (بدون نیاز به ورود یا ادمین)</h3>
+    <div class="row" style="justify-content:space-between">
+      <div>
+        <div class="muted">شناسه اختصاصی این سیستم</div>
+        <div class="idbox" id="myId">--- --- --- ---</div>
+      </div>
+      <div><span id="liveBadge" class="warn">وضعیت: در حال اتصال...</span></div>
+    </div>
+    <div id="idErr" class="err" style="margin-top:8px;font-size:13px"></div>
     <hr style="border-color:#24334d;margin:14px 0">
     <div class="row">
-      <input id="email" placeholder="ایمیل حساب کاربری" />
-      <input id="pass" type="password" placeholder="رمز عبور" />
-      <button onclick="login()">ورود به سرور</button>
+      <input id="cfgServer" style="min-width:250px;direction:ltr" placeholder="https://172.18.102.9" />
+      <label class="muted" style="display:flex;gap:6px;align-items:center;cursor:pointer">
+        <input id="cfgInsecure" type="checkbox" /> اجازه گواهی TLS خودامضا / IP محلی
+      </label>
+      <button class="sec" onclick="saveConfig()">ذخیره و اتصال</button>
     </div>
   </div>
+
   <div class="card">
     <h3>اتصال به دستگاه مقصد</h3>
     <div class="row">
@@ -188,39 +574,116 @@ fn build_ui_html(mode: &str, server_url: &str) -> String {
     </div>
     <div id="connOut" class="muted" style="margin-top:10px"></div>
   </div>
+
+  <div class="card">
+    <h3>ورود یا ثبت‌نام اختیاری (مبنا: ایمیل یکتا)</h3>
+    <div class="row">
+      <input id="email" type="email" placeholder="ایمیل" style="direction:ltr" />
+      <input id="pass" type="password" placeholder="رمز عبور (حداقل ۱۰ کاراکتر برای ثبت‌نام)" />
+      <button onclick="login()">ورود</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="regName" placeholder="نام کامل (برای ثبت‌نام)" />
+      <input id="regAdminCode" placeholder="کد امنیتی مدیر (اختیاری)" />
+      <button class="sec" onclick="registerAcc()">ثبت‌نام بدون نیاز به ادمین</button>
+    </div>
+    <div id="authOut" class="muted" style="margin-top:8px"></div>
+  </div>
+
   {admin_block}
 </div>
 <script>
-const SERVER = {server_json};
 let TOKEN = '';
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+function fmtId(id) {{
+  return id ? String(id).replace(/(\d{{3}})(?=\d)/g, '$1 ') : '--- --- --- ---';
+}}
+function renderStatus(s) {{
+  document.getElementById('cfgServer').value = s.server_url || '';
+  document.getElementById('cfgInsecure').checked = !!s.allow_insecure_tls;
+  document.getElementById('headerMeta').textContent = 'نسخه ' + (s.version||'') + ' • سرور: ' + (s.server_url||'');
+  if (s.public_id) document.getElementById('myId').textContent = fmtId(s.public_id);
+  const badge = document.getElementById('liveBadge');
+  if (s.presence === 'live') {{ badge.className = 'ok'; badge.textContent = 'وضعیت: Live (متصل به سرور)'; }}
+  else if (s.presence === 'connecting') {{ badge.className = 'warn'; badge.textContent = 'وضعیت: در حال اتصال...'; }}
+  else {{ badge.className = 'err'; badge.textContent = 'وضعیت: آفلاین'; }}
+  document.getElementById('idErr').textContent = s.last_error || '';
+}}
+async function loadStatus() {{
+  try {{
+    const r = await fetch('/local/status');
+    renderStatus(await r.json());
+  }} catch {{}}
+}}
+async function refreshId() {{
+  document.getElementById('liveBadge').textContent = 'وضعیت: در حال دریافت شناسه...';
+  try {{
+    const r = await fetch('/local/claim-id', {{method:'POST'}});
+    const d = await r.json();
+    if (!r.ok) {{
+      document.getElementById('idErr').textContent = (d.error && d.error.message) || 'خطا در دریافت شناسه';
+      document.getElementById('liveBadge').className = 'err';
+      document.getElementById('liveBadge').textContent = 'وضعیت: آفلاین';
+      return;
+    }}
+    renderStatus(d);
+  }} catch (e) {{
+    document.getElementById('idErr').textContent = e.message;
+  }}
+}}
+async function saveConfig() {{
+  const r = await fetch('/local/save-config', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+    server_url: document.getElementById('cfgServer').value,
+    allow_insecure_tls: document.getElementById('cfgInsecure').checked
+  }})}});
+  renderStatus(await r.json());
+}}
 async function login() {{
-  const r = await fetch(SERVER + '/api/v1/auth/login', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{identifier:email.value,password:pass.value,device_fingerprint:'nr-desktop'}})}});
-  const d = await r.json();
-  if (!r.ok) {{ connOut.textContent = (d.error && d.error.message) || 'خطا در ورود'; return; }}
-  TOKEN = d.access_token;
-  myId.textContent = (d.public_id || 'ADMIN-ACCOUNT').replace(/(\d{{3}})(?=\d)/g, '$1 ');
-  liveBadge.textContent = 'وضعیت: Live (متصل به سرور)';
-  connOut.textContent = 'ورود موفق بود.';
+  authOut.className = 'muted'; authOut.textContent = 'در حال ورود...';
+  try {{
+    const r = await fetch('/local/login', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      identifier: email.value, password: pass.value, device_fingerprint: 'nr-desktop'
+    }})}});
+    const d = await r.json();
+    if (!r.ok) {{ authOut.className = 'err'; authOut.textContent = (d.error && d.error.message) || 'خطا در ورود'; return; }}
+    TOKEN = d.access_token;
+    if (d.public_id) myId.textContent = fmtId(d.public_id);
+    authOut.className = 'ok'; authOut.textContent = 'ورود موفق بود: ' + ((d.account && d.account.email) || email.value);
+  }} catch (e) {{ authOut.className = 'err'; authOut.textContent = e.message; }}
+}}
+async function registerAcc() {{
+  authOut.className = 'muted'; authOut.textContent = 'در حال ثبت‌نام...';
+  try {{
+    const r = await fetch('/local/register', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      full_name: regName.value, email: email.value, password: pass.value, admin_security_code: regAdminCode.value
+    }})}});
+    const d = await r.json();
+    if (!r.ok) {{ authOut.className = 'err'; authOut.textContent = (d.error && d.error.message) || 'خطا در ثبت‌نام'; return; }}
+    authOut.className = 'ok'; authOut.textContent = d.message || 'ثبت‌نام انجام شد.';
+  }} catch (e) {{ authOut.className = 'err'; authOut.textContent = e.message; }}
 }}
 async function connectPeer() {{
-  if (!TOKEN) {{ connOut.textContent = 'ابتدا وارد حساب خود شوید.'; return; }}
-  const r = await fetch(SERVER + '/api/v1/sessions/request', {{method:'POST', headers:{{'Content-Type':'application/json','Authorization':'Bearer '+TOKEN}}, body:JSON.stringify({{target_public_id:peerId.value, quality:quality.value}})}});
+  if (!TOKEN) {{ connOut.className = 'warn'; connOut.textContent = 'برای درخواست نشست ابتدا وارد حساب ایمیل خود شوید.'; return; }}
+  const r = await fetch('/local/session-request', {{method:'POST', headers:{{'Content-Type':'application/json','Authorization':'Bearer '+TOKEN}}, body:JSON.stringify({{target_public_id:peerId.value, quality:quality.value}})}});
   const d = await r.json();
+  connOut.className = r.ok ? 'ok' : 'err';
   connOut.textContent = r.ok ? ('تیکت امن نشست صادر شد | Relay: ' + d.ticket.relay_id + ' | Session: ' + d.ticket.session_id.slice(0,12)) : ((d.error && d.error.message) || 'خطا');
 }}
 async function loadUsers() {{
-  if (!TOKEN) return;
-  const r = await fetch(SERVER + '/api/v1/users', {{headers:{{'Authorization':'Bearer '+TOKEN}}}});
+  if (!TOKEN) {{ document.getElementById('adminUsers').textContent = 'ابتدا با حساب مدیر وارد شوید.'; return; }}
+  const r = await fetch('/local/users', {{headers:{{'Authorization':'Bearer '+TOKEN}}}});
   const d = await r.json();
-  document.getElementById('adminUsers').innerHTML = (d.items||[]).map(u=>'<div>'+u.public_id+' — '+u.presence+'</div>').join('') || 'کاربری یافت نشد';
+  document.getElementById('adminUsers').innerHTML = (d.items||[]).map(u=>'<div><code>'+esc(u.public_id)+'</code> — '+esc(u.full_name||'')+' — '+esc(u.presence)+'</div>').join('') || 'کاربری یافت نشد';
 }}
 async function checkUpdate() {{
   const r = await fetch('/local/check-update');
   const d = await r.json();
+  if (!r.ok) {{ alert((d.error && d.error.message) || 'خطا در بررسی آپدیت'); return; }}
   alert(d.update_available ? ('نسخه جدید موجود است: ' + d.latest.version) : 'شما روی آخرین نسخه هستید.');
 }}
+loadStatus();
+setInterval(loadStatus, 5000);
 </script></body></html>"##,
         ver = env!("CARGO_PKG_VERSION"),
-        server_json = Json::from(server_url).to_json_string()
     )
 }

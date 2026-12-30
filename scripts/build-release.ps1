@@ -25,6 +25,7 @@ if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
 
 Write-Host "[1/4] Building Rust workspace (release)..."
 & $Cargo build --release
+if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed with exit code $LASTEXITCODE" }
 
 $BinDir = Join-Path $Root "target\release"
 $DistDir = Join-Path $Root "dist"

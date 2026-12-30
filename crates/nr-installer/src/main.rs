@@ -47,7 +47,10 @@ fn main() {
     }
 
     let mut install_dir: Option<PathBuf> = None;
-    let mut server_url = "http://127.0.0.1:8080".to_owned();
+    let default_server = option_env!("NR_DEFAULT_SERVER_URL").unwrap_or("https://172.18.102.9");
+    let mut server_url = default_server.to_owned();
+    let mut server_url_set = false;
+    let mut allow_insecure_tls: Option<bool> = None;
     let mut silent = false;
     let mut register_service = false;
     let mut create_shortcut = true;
@@ -63,13 +66,15 @@ fn main() {
             "--silent" | "/S" | "/s" => silent = true,
             "--register-service" => register_service = true,
             "--no-shortcut" => create_shortcut = false,
+            "--allow-insecure-tls" => allow_insecure_tls = Some(true),
             "--uninstall" => uninstall = true,
             "--install-dir" if i + 1 < args.len() => {
                 install_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             "--server-url" if i + 1 < args.len() => {
-                server_url = args[i + 1].clone();
+                server_url = args[i + 1].trim_end_matches('/').to_owned();
+                server_url_set = true;
                 i += 1;
             }
             _ => {}
@@ -118,14 +123,30 @@ fn main() {
         }
     }
 
-    let mut cfg = Json::obj();
-    cfg.set("mode", Json::from(mode.as_str()));
-    cfg.set("server_url", Json::from(server_url.as_str()));
-    cfg.set("device_uid", Json::from(random_uuid_v4()));
-    cfg.set("current_version", Json::from(env!("CARGO_PKG_VERSION")));
-    cfg.set("unattended_enabled", Json::from(false));
-    cfg.set("auto_update", Json::from(true));
     let cfg_path = target_dir.join("config.json");
+    let mut cfg = fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|raw| nr_proto::json::parse(&raw).ok())
+        .unwrap_or_else(Json::obj);
+    cfg.set("mode", Json::from(mode.as_str()));
+    if server_url_set || cfg.get_str("server_url").unwrap_or("").is_empty() || cfg.get_str("server_url") == Some("http://127.0.0.1:8080") {
+        cfg.set("server_url", Json::from(server_url.as_str()));
+    }
+    if cfg.get_str("device_uid").unwrap_or("").is_empty() {
+        cfg.set("device_uid", Json::from(random_uuid_v4()));
+    }
+    cfg.set("current_version", Json::from(env!("CARGO_PKG_VERSION")));
+    if cfg.get("unattended_enabled").is_none() {
+        cfg.set("unattended_enabled", Json::from(false));
+    }
+    if cfg.get("auto_update").is_none() {
+        cfg.set("auto_update", Json::from(true));
+    }
+    if let Some(ins) = allow_insecure_tls {
+        cfg.set("allow_insecure_tls", Json::from(ins));
+    } else if cfg.get("allow_insecure_tls").is_none() {
+        cfg.set("allow_insecure_tls", Json::from(false));
+    }
     let _ = fs::write(&cfg_path, cfg.to_pretty_string());
 
     if register_service {

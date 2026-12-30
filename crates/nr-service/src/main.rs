@@ -1,6 +1,5 @@
 //! NR Background Service & Client Self-Updater (with SHA-256 verification + automatic rollback).
 
-use nr_core::http::http_request;
 use nr_crypto::rand::random_uuid_v4;
 use nr_crypto::sha256::sha256_hex;
 use nr_proto::json::{self, Json};
@@ -9,6 +8,39 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SERVICE_NAME: &str = "NRRemoteService";
+const DEFAULT_SERVER_URL: &str = match option_env!("NR_DEFAULT_SERVER_URL") {
+    Some(v) => v,
+    None => "https://172.18.102.9",
+};
+
+fn curl_get(url: &str, allow_insecure_tls: bool) -> Result<(u16, Vec<u8>), String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-L", "--max-time", "20"]);
+    if allow_insecure_tls {
+        cmd.arg("-k");
+    }
+    cmd.args(["-w", "\n%{http_code}", url]);
+    let output = cmd.output().map_err(|e| format!("failed to run curl: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            "request failed".to_owned()
+        } else {
+            err
+        });
+    }
+    let raw = output.stdout;
+    let split = raw.iter().rposition(|&b| b == b'\n');
+    let (body, code_bytes) = match split {
+        Some(pos) => (&raw[..pos], &raw[pos + 1..]),
+        None => (&raw[..0], &raw[..]),
+    };
+    let status: u16 = String::from_utf8_lossy(code_bytes)
+        .trim()
+        .parse()
+        .map_err(|_| "invalid HTTP status".to_owned())?;
+    Ok((status, body.to_vec()))
+}
 
 fn default_config_path() -> PathBuf {
     let exe_dir = std::env::current_exe()
@@ -26,11 +58,12 @@ fn load_or_create_config(path: &Path) -> Json {
     }
     let mut cfg = Json::obj();
     cfg.set("mode", Json::from("user"));
-    cfg.set("server_url", Json::from("http://127.0.0.1:8080"));
+    cfg.set("server_url", Json::from(DEFAULT_SERVER_URL));
     cfg.set("device_uid", Json::from(random_uuid_v4()));
     cfg.set("current_version", Json::from(env!("CARGO_PKG_VERSION")));
     cfg.set("unattended_enabled", Json::from(false));
     cfg.set("auto_update", Json::from(true));
+    cfg.set("allow_insecure_tls", Json::from(false));
     let _ = fs::write(path, cfg.to_pretty_string());
     cfg
 }
@@ -40,7 +73,8 @@ fn main() {
     let cfg_path = default_config_path();
     let cfg = load_or_create_config(&cfg_path);
     let server_url = std::env::var("NR_SERVER_URL")
-        .unwrap_or_else(|_| cfg.get_str("server_url").unwrap_or("http://127.0.0.1:8080").to_owned());
+        .unwrap_or_else(|_| cfg.get_str("server_url").unwrap_or(DEFAULT_SERVER_URL).to_owned());
+    let allow_insecure_tls = cfg.get_bool("allow_insecure_tls").unwrap_or(false);
     let current_ver = cfg
         .get_str("current_version")
         .unwrap_or(env!("CARGO_PKG_VERSION"))
@@ -59,7 +93,7 @@ fn main() {
                 "{}/api/v1/updates/check?target=client&platform=windows-x64&channel=stable&current_version={current_ver}",
                 server_url.trim_end_matches('/')
             );
-            match http_request("GET", &url, None, None) {
+            match curl_get(&url, allow_insecure_tls) {
                 Ok((status, body)) => {
                     println!("HTTP {status}");
                     println!("{}", String::from_utf8_lossy(&body));
@@ -71,7 +105,7 @@ fn main() {
             }
         }
         "--apply-update" => {
-            if let Err(e) = apply_update(&cfg_path, &server_url, &current_ver) {
+            if let Err(e) = apply_update(&cfg_path, &server_url, &current_ver, allow_insecure_tls) {
                 eprintln!("[nr-service] update failed (safe state preserved): {e}");
                 std::process::exit(1);
             }
@@ -94,12 +128,12 @@ fn main() {
     }
 }
 
-fn apply_update(cfg_path: &Path, server_url: &str, current_ver: &str) -> Result<(), String> {
+fn apply_update(cfg_path: &Path, server_url: &str, current_ver: &str, allow_insecure_tls: bool) -> Result<(), String> {
     let check_url = format!(
         "{}/api/v1/updates/check?target=client&platform=windows-x64&channel=stable&current_version={current_ver}",
         server_url.trim_end_matches('/')
     );
-    let (status, body) = http_request("GET", &check_url, None, None)?;
+    let (status, body) = curl_get(&check_url, allow_insecure_tls)?;
     if status != 200 {
         return Err(format!("check endpoint returned HTTP {status}"));
     }
@@ -120,7 +154,7 @@ fn apply_update(cfg_path: &Path, server_url: &str, current_ver: &str) -> Result<
     };
 
     println!("[nr-service] downloading v{new_ver} from {full_dl} ...");
-    let (dl_status, bytes) = http_request("GET", &full_dl, None, None)?;
+    let (dl_status, bytes) = curl_get(&full_dl, allow_insecure_tls)?;
     if dl_status != 200 {
         return Err(format!("download failed with HTTP {dl_status}"));
     }
