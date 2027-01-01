@@ -554,15 +554,17 @@ fn handle_login(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
     tokens.set("account", clean_acc);
     if let Some(u) = s.array("users").iter().find(|u| u.get_str("account_id") == Some(&acc_id)).cloned() {
         let uid = u.get_str("id").unwrap_or("").to_owned();
-        let pid = u.get_str("public_id").unwrap_or("").to_owned();
-        tokens.set("public_id", Json::from(pid));
-        let dev_ip = effective_device_ip(req, body.get_str("lan_ip"));
         let dev_uid = body
             .get_str("device_uid")
             .map(|x| x.trim())
             .filter(|x| !x.is_empty())
             .map(|x| x.to_owned())
             .unwrap_or_else(|| format!("user-{uid}"));
+        let dev_token = body.get_str("device_token").unwrap_or("").trim();
+        let adopted_pid = maybe_adopt_guest_id(&mut s, &uid, &dev_uid, dev_token);
+        let pid = adopted_pid.unwrap_or_else(|| u.get_str("public_id").unwrap_or("").to_owned());
+        tokens.set("public_id", Json::from(pid));
+        let dev_ip = effective_device_ip(req, body.get_str("lan_ip"));
         let hostname = body.get_str("hostname").unwrap_or("Windows PC").trim().to_owned();
         upsert_user_device(&mut s, &uid, &dev_uid, &hostname, &dev_ip, now);
     }
@@ -2154,6 +2156,79 @@ fn effective_device_ip(req: &HttpRequest, body_lan_ip: Option<&str>) -> String {
         }
     }
     real
+}
+
+/// Promotes a verified guest device's 12-digit `public_id` onto the logged-in user account
+/// so the peer's guest number becomes its permanent number (when the user has no other bound device).
+fn maybe_adopt_guest_id(s: &mut Store, user_id: &str, dev_uid: &str, dev_token: &str) -> Option<String> {
+    if dev_uid.is_empty() || dev_uid.starts_with("user-") {
+        return None;
+    }
+    let guest_idx = s.array("users").iter().position(|u| {
+        u.get_str("device_uid") == Some(dev_uid)
+            && u.get_bool("is_guest").unwrap_or(false)
+            && u.get_str("id") != Some(user_id)
+    })?;
+    let guest = s.array("users")[guest_idx].clone();
+    let stored_hash = guest.get_str("device_token_hash").unwrap_or("");
+    if !stored_hash.is_empty() {
+        if dev_token.is_empty() {
+            return None;
+        }
+        let got_hash = Store::hash_key(dev_token);
+        if !nr_crypto::constant_time_eq(stored_hash.as_bytes(), got_hash.as_bytes()) {
+            return None;
+        }
+    }
+    // Don't steal/replace if the account is already bound to a different PC device
+    let has_other_device = s.array("devices").iter().any(|d| {
+        d.get_str("user_id") == Some(user_id) && d.get_str("device_uid") != Some(dev_uid)
+    });
+    if has_other_device {
+        return None;
+    }
+    let guest_pid = guest.get_str("public_id").filter(|p| !p.is_empty())?.to_owned();
+    let old_pid = s
+        .array("users")
+        .iter()
+        .find(|u| u.get_str("id") == Some(user_id))
+        .and_then(|u| u.get_str("public_id"))
+        .unwrap_or("")
+        .to_owned();
+
+    // Retire old unused user public_id so IDs are never recycled
+    if !old_pid.is_empty() && old_pid != guest_pid {
+        let mut ret = Json::obj();
+        ret.set("public_id", Json::from(old_pid));
+        ret.set("retired_at", Json::from(now_unix_secs()));
+        ret.set("reason", Json::from("adopted_guest_id"));
+        s.push("retired_public_ids", ret);
+    }
+
+    // Update user record to adopt the guest's 12-digit ID & device ownership
+    let mut updated = false;
+    for u in s.array_mut("users") {
+        if u.get_str("id") == Some(user_id) {
+            u.set("public_id", Json::from(guest_pid.clone()));
+            u.set("device_uid", Json::from(dev_uid));
+            if !stored_hash.is_empty() {
+                u.set("device_token_hash", Json::from(stored_hash));
+            }
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        return None;
+    }
+    // Remove duplicate guest user row & re-point device record to the real user
+    s.array_mut("users").remove(guest_idx);
+    for d in s.array_mut("devices") {
+        if d.get_str("device_uid") == Some(dev_uid) {
+            d.set("user_id", Json::from(user_id));
+        }
+    }
+    Some(guest_pid)
 }
 
 fn upsert_user_device(
@@ -5628,6 +5703,75 @@ mod tests {
             "root_admin",
         ));
         assert_eq!(r_otp.get_bool("auto_accepted"), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_id_adopted_on_login_and_persists() {
+        let (store, _root_id, dir) = test_store();
+        // 1) PC claims a guest 12-digit ID
+        let claim = parse_resp(&handle_claim_device_id(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/devices/claim-id",
+                r#"{"device_uid":"pc-guest-adopt-1","hostname":"Office-PC"}"#,
+            ),
+        ));
+        let guest_pid = claim.get_str("public_id").unwrap().to_owned();
+        let guest_tok = claim.get_str("device_token").unwrap().to_owned();
+
+        // 2) Seed a brand-new user account with a different initial public_id
+        let pass_hash = hash_secret("PassWord#2027").unwrap();
+        {
+            let mut s = store.lock().unwrap();
+            let mut acc = Json::obj();
+            acc.set("id", Json::from("acc-adopt-1"));
+            acc.set("role", Json::from("user"));
+            acc.set("full_name", Json::from("Adopt User"));
+            acc.set("email", Json::from("adopt@test.com"));
+            acc.set("password_hash", Json::from(pass_hash));
+            acc.set("status", Json::from("active"));
+            s.push("accounts", acc);
+
+            let mut u = Json::obj();
+            u.set("id", Json::from("usr-adopt-1"));
+            u.set("account_id", Json::from("acc-adopt-1"));
+            u.set("public_id", Json::from("999111222333"));
+            u.set("admin_id", Json::from("root"));
+            u.set("reseller_id", Json::from("root"));
+            u.set("is_active", Json::from(true));
+            s.push("users", u);
+        }
+
+        // 3) Login from that guest PC (proving ownership with device_token)
+        let login_resp = parse_resp(&handle_login(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/auth/login",
+                &format!(
+                    r#"{{"identifier":"adopt@test.com","password":"PassWord#2027","device_uid":"pc-guest-adopt-1","device_token":"{guest_tok}","hostname":"Office-PC"}}"#
+                ),
+            ),
+        ));
+        // The PC's guest 12-digit ID became the user's permanent ID!
+        assert_eq!(login_resp.get_str("public_id"), Some(guest_pid.as_str()));
+
+        // No duplicate guest row remains, and user-heartbeat keeps it live under the same ID
+        let s = store.lock().unwrap();
+        let matching_pid = s
+            .array("users")
+            .iter()
+            .filter(|u| u.get_str("public_id") == Some(guest_pid.as_str()))
+            .count();
+        assert_eq!(matching_pid, 1);
+        assert!(s
+            .array("retired_public_ids")
+            .iter()
+            .any(|r| r.get_str("public_id") == Some("999111222333")));
+        drop(s);
 
         let _ = fs::remove_dir_all(&dir);
     }

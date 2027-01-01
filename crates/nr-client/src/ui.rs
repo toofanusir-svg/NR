@@ -796,6 +796,29 @@ function renderStatus(s, forceConfig) {{
   if (MY_OTP_PW) document.getElementById('myOtpPw').textContent = MY_OTP_PW;
   renderPermPw();
 
+  // Restore persisted login state in UI across Windows logoff / restart until explicit Logout
+  if (s.logged_in && s.auth_token) {{
+    const wasEmpty = !TOKEN;
+    TOKEN = s.auth_token;
+    document.getElementById('btnLogout').classList.remove('hidden');
+    if (s.auth_email) {{
+      const ao = document.getElementById('authOut');
+      if (ao && (wasEmpty || !ao.textContent)) {{
+        ao.className = 'ok';
+        ao.textContent = 'وارد شده: ' + s.auth_email + (s.auth_role ? (' (' + s.auth_role + ')') : '');
+      }}
+    }}
+    if (wasEmpty && ['admin','reseller','root_admin'].includes(s.auth_role || '')) {{
+      loadUsers();
+      if (ADMIN_TIMER) clearInterval(ADMIN_TIMER);
+      ADMIN_TIMER = setInterval(loadUsers, 4000);
+    }}
+  }} else if (!s.logged_in && TOKEN) {{
+    TOKEN = '';
+    document.getElementById('btnLogout').classList.add('hidden');
+    if (ADMIN_TIMER) {{ clearInterval(ADMIN_TIMER); ADMIN_TIMER = null; }}
+  }}
+
   RECENT = s.recent_sessions || [];
   FAVORITES = s.favorites || [];
   renderActiveList();

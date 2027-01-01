@@ -217,7 +217,12 @@ fn rollback(cfg_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn curl_post_json(url: &str, body_json: &str, allow_insecure_tls: bool) -> Result<(u16, Vec<u8>), String> {
+fn curl_post_json_auth(
+    url: &str,
+    body_json: &str,
+    bearer: Option<&str>,
+    allow_insecure_tls: bool,
+) -> Result<(u16, Vec<u8>), String> {
     use std::io::Write;
     use std::process::Stdio;
     let mut cmd = Command::new("curl");
@@ -230,17 +235,14 @@ fn curl_post_json(url: &str, body_json: &str, allow_insecure_tls: bool) -> Resul
     if allow_insecure_tls {
         cmd.arg("-k");
     }
-    cmd.args([
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "--data-binary",
-        "@-",
-        "-w",
-        "\n%{http_code}",
-        url,
-    ]);
+    cmd.args(["-X", "POST", "-H", "Content-Type: application/json"]);
+    if let Some(tok) = bearer {
+        let t = tok.trim();
+        if !t.is_empty() {
+            cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
+        }
+    }
+    cmd.args(["--data-binary", "@-", "-w", "\n%{http_code}", url]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -263,6 +265,35 @@ fn curl_post_json(url: &str, body_json: &str, allow_insecure_tls: bool) -> Resul
         .parse()
         .map_err(|_| "invalid HTTP status".to_owned())?;
     Ok((status, body.to_vec()))
+}
+
+fn try_refresh_tokens(cfg_path: &Path, server_url: &str, insecure: bool, failed_access: &str) -> Option<String> {
+    // Re-read config first in case the GUI process already rotated tokens
+    let mut cfg = load_or_create_config(cfg_path);
+    let cur_access = cfg.get_str("auth_access_token").unwrap_or("").to_owned();
+    if !cur_access.is_empty() && cur_access != failed_access {
+        return Some(cur_access);
+    }
+    let refresh = cfg.get_str("auth_refresh_token").unwrap_or("").to_owned();
+    if refresh.is_empty() {
+        return None;
+    }
+    let mut b = Json::obj();
+    b.set("refresh_token", Json::from(refresh.as_str()));
+    let url = format!("{server_url}/api/v1/auth/refresh");
+    if let Ok((200, resp)) = curl_post_json_auth(&url, &b.to_json_string(), None, insecure) {
+        if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
+            if let Some(new_acc) = j.get_str("access_token").filter(|s| !s.is_empty()) {
+                cfg.set("auth_access_token", Json::from(new_acc));
+                if let Some(new_ref) = j.get_str("refresh_token").filter(|s| !s.is_empty()) {
+                    cfg.set("auth_refresh_token", Json::from(new_ref));
+                }
+                let _ = fs::write(cfg_path, cfg.to_pretty_string());
+                return Some(new_acc.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn service_worker(stop: &std::sync::atomic::AtomicBool) {
@@ -291,9 +322,38 @@ fn service_worker(stop: &std::sync::atomic::AtomicBool) {
         } else {
             String::new()
         };
+        let auth_access = cfg.get_str("auth_access_token").unwrap_or("").to_owned();
+        let auth_refresh = cfg.get_str("auth_refresh_token").unwrap_or("").to_owned();
 
-        // Ensure device has a persistent 12-digit ID & token even if booted before any user logs in
-        if dtok.is_empty() && !duid.is_empty() {
+        let mut handled_resp: Option<Vec<u8>> = None;
+
+        // 1) If a user is logged in (persisted across Windows logoff / reboot), keep THAT user ONLINE 24/7!
+        if !auth_access.is_empty() || !auth_refresh.is_empty() {
+            let mut body = Json::obj();
+            body.set("device_uid", Json::from(duid.as_str()));
+            body.set(
+                "hostname",
+                Json::from(std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_owned())),
+            );
+            if !perm_hash.is_empty() {
+                body.set("permanent_password_hash", Json::from(perm_hash.as_str()));
+            }
+            let url = format!("{server_url}/api/v1/devices/user-heartbeat");
+            match curl_post_json_auth(&url, &body.to_json_string(), Some(&auth_access), insecure) {
+                Ok((200, resp)) => {
+                    handled_resp = Some(resp);
+                }
+                Ok((401, _)) => {
+                    if let Some(new_tok) = try_refresh_tokens(&cfg_path, &server_url, insecure, &auth_access) {
+                        if let Ok((200, resp)) = curl_post_json_auth(&url, &body.to_json_string(), Some(&new_tok), insecure) {
+                            handled_resp = Some(resp);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if dtok.is_empty() && !duid.is_empty() {
+            // 2) Guest mode without token yet: claim persistent 12-digit ID
             let mut claim = Json::obj();
             claim.set("device_uid", Json::from(duid.as_str()));
             claim.set("hostname", Json::from(std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_owned())));
@@ -303,7 +363,7 @@ fn service_worker(stop: &std::sync::atomic::AtomicBool) {
                 claim.set("permanent_password_hash", Json::from(perm_hash.as_str()));
             }
             let url = format!("{server_url}/api/v1/devices/claim-id");
-            if let Ok((st, resp)) = curl_post_json(&url, &claim.to_json_string(), insecure) {
+            if let Ok((st, resp)) = curl_post_json_auth(&url, &claim.to_json_string(), None, insecure) {
                 if st == 200 || st == 201 {
                     if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
                         if let Some(pid) = j.get_str("public_id") {
@@ -317,6 +377,7 @@ fn service_worker(stop: &std::sync::atomic::AtomicBool) {
                 }
             }
         } else if !duid.is_empty() && !dtok.is_empty() {
+            // 3) Guest heartbeat
             let mut body = Json::obj();
             body.set("device_uid", Json::from(duid.as_str()));
             body.set("device_token", Json::from(dtok.as_str()));
@@ -324,28 +385,32 @@ fn service_worker(stop: &std::sync::atomic::AtomicBool) {
                 body.set("permanent_password_hash", Json::from(perm_hash.as_str()));
             }
             let url = format!("{server_url}/api/v1/devices/guest-heartbeat");
-            if let Ok((200, resp)) = curl_post_json(&url, &body.to_json_string(), insecure) {
-                if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
-                    if let Some(pending) = j.get("pending_sessions").and_then(Json::as_array) {
-                        for p in pending {
-                            if !p.get_bool("auto_accepted").unwrap_or(false) {
-                                continue;
-                            }
-                            let sid = p.get_str("session_id").unwrap_or("");
-                            let tok = p.get_str("supportee_token").unwrap_or("");
-                            let q = p.get_str("quality").unwrap_or("balanced");
-                            let pr = p.get_str("protocol").unwrap_or("video_stream");
-                            if sid.is_empty() || tok.is_empty() || spawned.contains(sid) {
-                                continue;
-                            }
-                            if client_exe.exists() {
-                                let args = format!("--host-session {sid} {tok} {q} {pr}");
-                                let exe_s = client_exe.display().to_string();
-                                if nr_core::win_service::spawn_in_active_console_session(&exe_s, &args).is_ok() {
-                                    spawned.insert(sid.to_owned());
-                                    if spawned.len() > 200 {
-                                        spawned.clear();
-                                    }
+            if let Ok((200, resp)) = curl_post_json_auth(&url, &body.to_json_string(), None, insecure) {
+                handled_resp = Some(resp);
+            }
+        }
+
+        if let Some(resp) = handled_resp {
+            if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
+                if let Some(pending) = j.get("pending_sessions").and_then(Json::as_array) {
+                    for p in pending {
+                        if !p.get_bool("auto_accepted").unwrap_or(false) {
+                            continue;
+                        }
+                        let sid = p.get_str("session_id").unwrap_or("");
+                        let tok = p.get_str("supportee_token").unwrap_or("");
+                        let q = p.get_str("quality").unwrap_or("balanced");
+                        let pr = p.get_str("protocol").unwrap_or("video_stream");
+                        if sid.is_empty() || tok.is_empty() || spawned.contains(sid) {
+                            continue;
+                        }
+                        if client_exe.exists() {
+                            let args = format!("--host-session {sid} {tok} {q} {pr}");
+                            let exe_s = client_exe.display().to_string();
+                            if nr_core::win_service::spawn_in_active_console_session(&exe_s, &args).is_ok() {
+                                spawned.insert(sid.to_owned());
+                                if spawned.len() > 200 {
+                                    spawned.clear();
                                 }
                             }
                         }

@@ -605,11 +605,11 @@ fn send_heartbeat(state: &Arc<Mutex<ClientState>>) {
                 }
             }
             Ok((401, _)) => {
-                let mut st = state.lock().unwrap();
-                st.auth_token = None;
-                st.auth_public_id = None;
-                st.auth_email = None;
-                st.auth_role = None;
+                // Never log out on 15m access token expiry! Try refresh_token rotation first.
+                if let Some(new_tok) = try_refresh_client_tokens(state, &tok) {
+                    let mut st = state.lock().unwrap();
+                    st.auth_token = Some(new_tok);
+                }
             }
             Ok(_) => {}
             Err(e) => {
@@ -1090,6 +1090,24 @@ fn main() {
             p
         });
 
+    // Restore persisted login session from config.json (survives Windows logoff/reboot until explicit Logout!)
+    let init_auth_token = cfg
+        .get_str("auth_access_token")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned());
+    let init_auth_pid = cfg
+        .get_str("auth_public_id")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned());
+    let init_auth_email = cfg
+        .get_str("auth_email")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned());
+    let init_auth_role = cfg
+        .get_str("auth_role")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned());
+
     let state = Arc::new(Mutex::new(ClientState {
         config_path: cfg_path,
         cfg,
@@ -1099,10 +1117,10 @@ fn main() {
         active_share: None,
         active_viewer: None,
         share_status: String::new(),
-        auth_token: None,
-        auth_public_id: None,
-        auth_email: None,
-        auth_role: None,
+        auth_token: init_auth_token,
+        auth_public_id: init_auth_pid,
+        auth_email: init_auth_email,
+        auth_role: init_auth_role,
         one_time_password: init_otp,
         clear_perm_pending: false,
     }));
@@ -1162,6 +1180,7 @@ fn status_json(state: &Arc<Mutex<ClientState>>) -> Json {
     o.set("guest_public_id", Json::from(st.public_id()));
     o.set("auth_email", Json::from(st.auth_email.clone().unwrap_or_default()));
     o.set("auth_role", Json::from(st.auth_role.clone().unwrap_or_default()));
+    o.set("auth_token", Json::from(st.auth_token.clone().unwrap_or_default()));
     o.set("logged_in", Json::from(st.auth_token.is_some()));
     o.set("presence", Json::from(st.presence.clone()));
     o.set("last_error", Json::from(st.last_error.clone()));
@@ -1204,6 +1223,50 @@ fn status_json(state: &Arc<Mutex<ClientState>>) -> Json {
     o
 }
 
+fn try_refresh_tokens_file(cfg_path: &PathBuf, server_url: &str, insecure: bool, failed_access: &str) -> Option<String> {
+    let mut cfg = load_or_init_config(cfg_path);
+    let cur = cfg.get_str("auth_access_token").unwrap_or("").to_owned();
+    if !cur.is_empty() && cur != failed_access {
+        return Some(cur);
+    }
+    let refresh = cfg.get_str("auth_refresh_token").unwrap_or("").to_owned();
+    if refresh.is_empty() {
+        return None;
+    }
+    let mut b = Json::obj();
+    b.set("refresh_token", Json::from(refresh.as_str()));
+    let url = format!("{server_url}/api/v1/auth/refresh");
+    if let Ok((200, resp)) = curl_request("POST", &url, None, Some(&b.to_json_string()), insecure) {
+        if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
+            if let Some(new_acc) = j.get_str("access_token").filter(|s| !s.is_empty()) {
+                cfg.set("auth_access_token", Json::from(new_acc));
+                if let Some(new_ref) = j.get_str("refresh_token").filter(|s| !s.is_empty()) {
+                    cfg.set("auth_refresh_token", Json::from(new_ref));
+                }
+                let _ = fs::write(cfg_path, cfg.to_pretty_string());
+                return Some(new_acc.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn try_refresh_client_tokens(state: &Arc<Mutex<ClientState>>, failed_access: &str) -> Option<String> {
+    let (cfg_path, server_url, insecure) = {
+        let st = state.lock().unwrap();
+        (st.config_path.clone(), st.server_url(), st.allow_insecure_tls())
+    };
+    let new_tok = try_refresh_tokens_file(&cfg_path, &server_url, insecure, failed_access)?;
+    let disk_cfg = load_or_init_config(&cfg_path);
+    let mut st = state.lock().unwrap();
+    st.cfg.set("auth_access_token", Json::from(new_tok.as_str()));
+    if let Some(r) = disk_cfg.get_str("auth_refresh_token").filter(|s| !s.is_empty()) {
+        st.cfg.set("auth_refresh_token", Json::from(r));
+    }
+    st.save();
+    Some(new_tok)
+}
+
 fn client_service_worker(stop: &AtomicBool) {
     use std::collections::HashSet;
     let cfg_path = config_path();
@@ -1225,8 +1288,30 @@ fn client_service_worker(stop: &AtomicBool) {
         } else {
             String::new()
         };
+        let auth_access = cfg.get_str("auth_access_token").unwrap_or("").to_owned();
+        let auth_refresh = cfg.get_str("auth_refresh_token").unwrap_or("").to_owned();
+        let mut handled_resp: Option<Vec<u8>> = None;
 
-        if dtok.is_empty() && !duid.is_empty() {
+        if !auth_access.is_empty() || !auth_refresh.is_empty() {
+            let mut body = Json::obj();
+            body.set("device_uid", Json::from(duid.as_str()));
+            body.set("hostname", Json::from(hostname_str()));
+            if !perm_hash.is_empty() {
+                body.set("permanent_password_hash", Json::from(perm_hash.as_str()));
+            }
+            let url = format!("{server_url}/api/v1/devices/user-heartbeat");
+            match curl_request("POST", &url, Some(&auth_access), Some(&body.to_json_string()), insecure) {
+                Ok((200, resp)) => handled_resp = Some(resp),
+                Ok((401, _)) => {
+                    if let Some(new_tok) = try_refresh_tokens_file(&cfg_path, &server_url, insecure, &auth_access) {
+                        if let Ok((200, resp)) = curl_request("POST", &url, Some(&new_tok), Some(&body.to_json_string()), insecure) {
+                            handled_resp = Some(resp);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if dtok.is_empty() && !duid.is_empty() {
             let mut claim = Json::obj();
             claim.set("device_uid", Json::from(duid.as_str()));
             claim.set("hostname", Json::from(hostname_str()));
@@ -1258,26 +1343,30 @@ fn client_service_worker(stop: &AtomicBool) {
             }
             let url = format!("{server_url}/api/v1/devices/guest-heartbeat");
             if let Ok((200, resp)) = curl_request("POST", &url, None, Some(&body.to_json_string()), insecure) {
-                if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
-                    if let Some(pending) = j.get("pending_sessions").and_then(Json::as_array) {
-                        for p in pending {
-                            if !p.get_bool("auto_accepted").unwrap_or(false) {
-                                continue;
-                            }
-                            let sid = p.get_str("session_id").unwrap_or("");
-                            let tok = p.get_str("supportee_token").unwrap_or("");
-                            let q = p.get_str("quality").unwrap_or("balanced");
-                            let pr = p.get_str("protocol").unwrap_or("video_stream");
-                            if sid.is_empty() || tok.is_empty() || spawned.contains(sid) {
-                                continue;
-                            }
-                            let args = format!("--host-session {sid} {tok} {q} {pr}");
-                            let exe_s = cur_exe.display().to_string();
-                            if nr_core::win_service::spawn_in_active_console_session(&exe_s, &args).is_ok() {
-                                spawned.insert(sid.to_owned());
-                                if spawned.len() > 200 {
-                                    spawned.clear();
-                                }
+                handled_resp = Some(resp);
+            }
+        }
+
+        if let Some(resp) = handled_resp {
+            if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
+                if let Some(pending) = j.get("pending_sessions").and_then(Json::as_array) {
+                    for p in pending {
+                        if !p.get_bool("auto_accepted").unwrap_or(false) {
+                            continue;
+                        }
+                        let sid = p.get_str("session_id").unwrap_or("");
+                        let tok = p.get_str("supportee_token").unwrap_or("");
+                        let q = p.get_str("quality").unwrap_or("balanced");
+                        let pr = p.get_str("protocol").unwrap_or("video_stream");
+                        if sid.is_empty() || tok.is_empty() || spawned.contains(sid) {
+                            continue;
+                        }
+                        let args = format!("--host-session {sid} {tok} {q} {pr}");
+                        let exe_s = cur_exe.display().to_string();
+                        if nr_core::win_service::spawn_in_active_console_session(&exe_s, &args).is_ok() {
+                            spawned.insert(sid.to_owned());
+                            if spawned.len() > 200 {
+                                spawned.clear();
                             }
                         }
                     }
@@ -1469,11 +1558,14 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
         },
         ("POST", "/local/login") => {
             let mut body = json::parse(req.body_str()).unwrap_or_else(|_| Json::obj());
-            let (server_url, dev_uid) = {
+            let (server_url, dev_uid, dev_tok) = {
                 let st = state.lock().unwrap();
-                (st.server_url(), st.device_uid())
+                (st.server_url(), st.device_uid(), st.device_token())
             };
             body.set("device_uid", Json::from(dev_uid));
+            if !dev_tok.is_empty() {
+                body.set("device_token", Json::from(dev_tok));
+            }
             body.set("hostname", Json::from(hostname_str()));
             let lan_ip = detect_lan_ip(&server_url);
             if !lan_ip.is_empty() {
@@ -1483,22 +1575,27 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
             if resp.status == 200 {
                 if let Ok(d) = json::parse(&String::from_utf8_lossy(&resp.body)) {
                     let mut st = state.lock().unwrap();
-                    st.auth_token = d.get_str("access_token").map(|s| s.to_owned());
-                    st.auth_public_id = d
-                        .get_str("public_id")
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_owned());
-                    st.auth_email = d
-                        .get("account")
-                        .and_then(|a| a.get_str("email"))
-                        .map(|s| s.to_owned());
-                    st.auth_role = d
-                        .get("account")
-                        .and_then(|a| a.get_str("role"))
-                        .map(|s| s.to_owned());
+                    let acc_tok = d.get_str("access_token").map(|s| s.to_owned());
+                    let ref_tok = d.get_str("refresh_token").map(|s| s.to_owned());
+                    let pid = d.get_str("public_id").filter(|s| !s.is_empty()).map(|s| s.to_owned());
+                    let email = d.get("account").and_then(|a| a.get_str("email")).map(|s| s.to_owned());
+                    let role = d.get("account").and_then(|a| a.get_str("role")).map(|s| s.to_owned());
+                    st.auth_token = acc_tok.clone();
+                    st.auth_public_id = pid.clone();
+                    st.auth_email = email.clone();
+                    st.auth_role = role.clone();
+                    if let Some(v) = acc_tok { st.cfg.set("auth_access_token", Json::from(v)); }
+                    if let Some(v) = ref_tok { st.cfg.set("auth_refresh_token", Json::from(v)); }
+                    if let Some(v) = pid {
+                        st.cfg.set("auth_public_id", Json::from(v.as_str()));
+                        st.cfg.set("public_id", Json::from(v.as_str()));
+                    }
+                    if let Some(v) = email { st.cfg.set("auth_email", Json::from(v)); }
+                    if let Some(v) = role { st.cfg.set("auth_role", Json::from(v)); }
                     st.presence = "live".to_owned();
                     st.last_error.clear();
                     st.pending_sessions.clear();
+                    st.save();
                 }
                 let hb_state = Arc::clone(&state);
                 thread::spawn(move || send_heartbeat(&hb_state));
@@ -1513,6 +1610,14 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                 st.auth_email = None;
                 st.auth_role = None;
                 st.pending_sessions.clear();
+                if let Json::Object(ref mut m) = st.cfg {
+                    m.remove("auth_access_token");
+                    m.remove("auth_refresh_token");
+                    m.remove("auth_public_id");
+                    m.remove("auth_email");
+                    m.remove("auth_role");
+                }
+                st.save();
             }
             let hb_state = Arc::clone(&state);
             thread::spawn(move || send_heartbeat(&hb_state));
