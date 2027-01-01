@@ -1130,7 +1130,7 @@ async function pollP2pFrameLoop() {{
         document.getElementById('viewerWait').classList.add('hidden');
         document.getElementById('viewerStatus').className = 'ok';
         document.getElementById('viewerStatus').textContent = 'متصل (P2P مستقیم)';
-        document.getElementById('viewerStats').textContent = fw + 'x' + fh + ' | ' + Math.round(blob.size/1024) + 'KB | ' + rtt + 'ms';
+        document.getElementById('viewerStats').textContent = fw + 'x' + fh + ' | ' + Math.round(blob.size/1024) + 'KB | ' + rtt + 'ms' + (VIEW_SESSION.quality ? ' | ' + VIEW_SESSION.quality : '');
       }}
     }}
   }} catch {{}}
@@ -1179,9 +1179,14 @@ async function changeViewerProtocol(p) {{
 async function changeViewerQuality(q) {{
   document.getElementById('quality').value = q;
   if (!VIEW_SESSION) return;
-  await fetch('/local/session-quality', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
-    session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok, quality: q
-  }})}}).catch(()=>{{}});
+  VIEW_SESSION.quality = q;
+  try {{
+    const r = await fetch('/local/session-quality', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
+      session_id: VIEW_SESSION.sid, token: VIEW_SESSION.tok, quality: q
+    }})}});
+    if (r.ok) toast('کیفیت به‌صورت زنده تغییر کرد: ' + q);
+    else toast('خطا در تغییر کیفیت');
+  }} catch {{ toast('خطا در ارتباط با سرور'); }}
 }}
 async function pollFrameLoop() {{
   if (!VIEW_SESSION) return;
@@ -1207,7 +1212,7 @@ async function pollFrameLoop() {{
       document.getElementById('viewerWait').classList.add('hidden');
       document.getElementById('viewerStatus').className = 'ok';
       document.getElementById('viewerStatus').textContent = useP2p ? 'متصل (P2P VNC)' : 'متصل (VNC)';
-      document.getElementById('viewerStats').textContent = (r.headers.get('x-nr-width')||'?') + 'x' + (r.headers.get('x-nr-height')||'?') + ' | ' + Math.round(blob.size/1024) + 'KB';
+      document.getElementById('viewerStats').textContent = (r.headers.get('x-nr-width')||'?') + 'x' + (r.headers.get('x-nr-height')||'?') + ' | ' + Math.round(blob.size/1024) + 'KB' + (VIEW_SESSION.quality ? ' | ' + VIEW_SESSION.quality : '');
     }} else if (useP2p) {{ nextDelay = 25; }}
     else if (r.status === 404 || r.headers.get('x-nr-state') === 'ended') {{
       document.getElementById('viewerStatus').className = 'err';

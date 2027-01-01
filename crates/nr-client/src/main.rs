@@ -724,10 +724,29 @@ fn start_host_share(
     thread::spawn(move || {
         let mut last_poll = std::time::Instant::now() - Duration::from_secs(10);
         while !in_stop.load(Ordering::Relaxed) {
-            // Drain direct P2P input immediately (zero server latency!)
+            // Drain direct P2P input & control (quality/protocol) immediately (<5ms latency!)
             if let Some(ref p) = in_p2p {
                 for ev in p.pop_input_events() {
                     desktop::inject_input_event(&ev);
+                }
+                for ctrl in p.pop_control_events() {
+                    match ctrl.get_str("type").unwrap_or("") {
+                        "quality" => {
+                            if let Some(q) = ctrl.get_str("value") {
+                                if matches!(q, "speed_priority" | "balanced" | "quality_priority") {
+                                    *in_quality.lock().unwrap() = q.to_owned();
+                                }
+                            }
+                        }
+                        "protocol" => {
+                            if let Some(pr) = ctrl.get_str("value") {
+                                if matches!(pr, "video_stream" | "vnc_frame" | "rdp") {
+                                    *in_protocol.lock().unwrap() = pr.to_owned();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             let direct = in_p2p
@@ -735,7 +754,7 @@ fn start_host_share(
                 .map(|p| p.is_direct_connected())
                 .unwrap_or(false);
             let poll_interval = if direct {
-                Duration::from_millis(750)
+                Duration::from_millis(300)
             } else {
                 Duration::from_millis(45)
             };
@@ -1022,6 +1041,34 @@ fn main() {
         i += 1;
     }
 
+    // Single-instance check for GUI mode so duplicate hidden processes never fight over OTP!
+    let mode_now = cfg.get_str("mode").unwrap_or("user").to_owned();
+    let ui_url_file = std::env::temp_dir().join(format!("nr-client-ui-{mode_now}.url"));
+    if !no_open {
+        if let Ok(existing_url) = fs::read_to_string(&ui_url_file) {
+            let u = existing_url.trim().to_owned();
+            if u.starts_with("http://127.0.0.1:") {
+                let probe = format!("{u}local/status");
+                if let Ok((200, _)) = curl_request_bytes("GET", &probe, None, "application/json", None, false, 1) {
+                    open_app_window(&u);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Reuse persisted one_time_password if present (prevents OTP drift across relaunches/UI reloads)
+    let init_otp = cfg
+        .get_str("one_time_password")
+        .map(|s| s.trim())
+        .filter(|s| s.len() >= 4)
+        .map(|s| s.to_owned())
+        .unwrap_or_else(|| {
+            let p = gen_one_time_password();
+            cfg.set("one_time_password", Json::from(p.as_str()));
+            p
+        });
+
     let state = Arc::new(Mutex::new(ClientState {
         config_path: cfg_path,
         cfg,
@@ -1035,7 +1082,7 @@ fn main() {
         auth_public_id: None,
         auth_email: None,
         auth_role: None,
-        one_time_password: gen_one_time_password(),
+        one_time_password: init_otp,
         clear_perm_pending: false,
     }));
     state.lock().unwrap().save();
@@ -1053,6 +1100,9 @@ fn main() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback UI port");
     let port = listener.local_addr().unwrap().port();
     let ui_url = format!("http://127.0.0.1:{port}/");
+    if !no_open {
+        let _ = fs::write(&ui_url_file, &ui_url);
+    }
     {
         let st = state.lock().unwrap();
         println!(
@@ -1480,7 +1530,10 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                             st.save();
                         }
                         _ => {
-                            st.one_time_password = gen_one_time_password();
+                            let fresh = gen_one_time_password();
+                            st.one_time_password = fresh.clone();
+                            st.cfg.set("one_time_password", Json::from(fresh));
+                            st.save();
                         }
                     }
                 }
@@ -1630,9 +1683,43 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
             HttpResponse::json(200, &status_json(&state))
         }
         ("POST", "/local/session-quality") => {
+            if let Ok(b) = json::parse(req.body_str()) {
+                if let (Some(sid), Some(q)) = (b.get_str("session_id"), b.get_str("quality")) {
+                    let viewer_p2p = state
+                        .lock()
+                        .unwrap()
+                        .active_viewer
+                        .as_ref()
+                        .filter(|v| v.session_id == sid)
+                        .map(|v| Arc::clone(&v.p2p));
+                    if let Some(p) = viewer_p2p {
+                        let mut ctrl = Json::obj();
+                        ctrl.set("type", Json::from("quality"));
+                        ctrl.set("value", Json::from(q));
+                        let _ = p.send_control_json(&ctrl.to_json_string());
+                    }
+                }
+            }
             proxy_pass(&state, "POST", "/api/v1/sessions/quality", None, Some(req.body_str()))
         }
         ("POST", "/local/session-protocol") => {
+            if let Ok(b) = json::parse(req.body_str()) {
+                if let (Some(sid), Some(pr)) = (b.get_str("session_id"), b.get_str("protocol")) {
+                    let viewer_p2p = state
+                        .lock()
+                        .unwrap()
+                        .active_viewer
+                        .as_ref()
+                        .filter(|v| v.session_id == sid)
+                        .map(|v| Arc::clone(&v.p2p));
+                    if let Some(p) = viewer_p2p {
+                        let mut ctrl = Json::obj();
+                        ctrl.set("type", Json::from("protocol"));
+                        ctrl.set("value", Json::from(pr));
+                        let _ = p.send_control_json(&ctrl.to_json_string());
+                    }
+                }
+            }
             proxy_pass(&state, "POST", "/api/v1/sessions/protocol", None, Some(req.body_str()))
         }
         ("GET", "/local/session-status") => {

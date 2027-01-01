@@ -73,6 +73,7 @@ pub struct P2pSession {
     frame_seq_tx: AtomicU32,
     latest_frame: Mutex<Option<(u64, u16, u16, Vec<u8>)>>,
     incoming_input: Mutex<VecDeque<Json>>,
+    incoming_control: Mutex<VecDeque<Json>>,
     local_candidates: Mutex<Vec<String>>,
     peer_candidates: Mutex<Vec<SocketAddr>>,
     stop: Arc<AtomicBool>,
@@ -119,6 +120,7 @@ impl P2pSession {
             frame_seq_tx: AtomicU32::new(1),
             latest_frame: Mutex::new(None),
             incoming_input: Mutex::new(VecDeque::new()),
+            incoming_control: Mutex::new(VecDeque::new()),
             local_candidates: Mutex::new(initial_cands),
             peer_candidates: Mutex::new(Vec::new()),
             stop: Arc::clone(&stop),
@@ -351,6 +353,17 @@ impl P2pSession {
                                     }
                                 }
                             }
+                            msg_type::CONTROL_JSON => {
+                                if let Ok(txt) = std::str::from_utf8(&payload) {
+                                    if let Ok(j) = json::parse(txt) {
+                                        let mut q = rx_me.incoming_control.lock().unwrap();
+                                        if q.len() >= 64 {
+                                            q.pop_front();
+                                        }
+                                        q.push_back(j);
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -485,8 +498,29 @@ impl P2pSession {
         None
     }
 
+    pub fn send_control_json(&self, json_str: &str) -> bool {
+        if !self.is_direct_connected() {
+            return false;
+        }
+        let (Some(key), Some(addr)) = (*self.key.lock().unwrap(), *self.peer_addr.lock().unwrap())
+        else {
+            return false;
+        };
+        let bytes = json_str.as_bytes();
+        if bytes.is_empty() || bytes.len() > 1400 {
+            return false;
+        }
+        let nonce = make_nonce(self.dir_tag, self.send_counter.fetch_add(1, Ordering::Relaxed));
+        let pkt = seal_packet(&key, msg_type::CONTROL_JSON, &nonce, bytes);
+        self.socket.send_to(&pkt, addr).is_ok()
+    }
+
     pub fn pop_input_events(&self) -> Vec<Json> {
         self.incoming_input.lock().unwrap().drain(..).collect()
+    }
+
+    pub fn pop_control_events(&self) -> Vec<Json> {
+        self.incoming_control.lock().unwrap().drain(..).collect()
     }
 
     fn encrypt_tunnel_b64(&self, plain: &[u8]) -> Option<(String, String)> {

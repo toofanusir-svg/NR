@@ -15,35 +15,35 @@ pub fn profile_for(quality: &str, protocol: &str) -> QualityProfile {
     let is_stream = protocol == "video_stream";
     match (quality, is_stream) {
         ("speed_priority", true) => QualityProfile {
-            max_width: 720,
-            jpeg_quality: 30,
-            capture_delay_ms: 8,
+            max_width: 640,
+            jpeg_quality: 28,
+            capture_delay_ms: 10,
         },
         ("speed_priority", false) => QualityProfile {
-            max_width: 800,
-            jpeg_quality: 38,
-            capture_delay_ms: 30,
+            max_width: 720,
+            jpeg_quality: 35,
+            capture_delay_ms: 28,
         },
         ("quality_priority", true) => QualityProfile {
-            max_width: 1440,
-            jpeg_quality: 74,
-            capture_delay_ms: 25,
+            max_width: 1920,
+            jpeg_quality: 84,
+            capture_delay_ms: 28,
         },
         ("quality_priority", false) => QualityProfile {
-            max_width: 1920,
-            jpeg_quality: 85,
-            capture_delay_ms: 90,
+            max_width: 0, // native full resolution
+            jpeg_quality: 90,
+            capture_delay_ms: 85,
         },
         (_, true) => QualityProfile {
             // balanced continuous video stream
-            max_width: 960,
-            jpeg_quality: 48,
-            capture_delay_ms: 16,
+            max_width: 1024,
+            jpeg_quality: 52,
+            capture_delay_ms: 18,
         },
         (_, false) => QualityProfile {
             // balanced VNC snapshot
-            max_width: 1024,
-            jpeg_quality: 55,
+            max_width: 1152,
+            jpeg_quality: 60,
             capture_delay_ms: 45,
         },
     }
