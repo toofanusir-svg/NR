@@ -369,18 +369,35 @@ pub fn build_ui_html(mode: &str, server_url: &str) -> String {
 
         <div class="metric-block">
           <div class="metric-head">
-            <span id="pwLabel">رمز یک‌بارمصرف</span>
+            <span>رمز یک‌بارمصرف (متغیر)</span>
             <div class="pw-actions">
-              <button class="icon-btn" title="تغییر رمز یک‌بارمصرف" onclick="rotatePassword()">
+              <button class="icon-btn" title="تولید رمز متغیر جدید" onclick="rotatePassword()">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
               </button>
-              <button class="icon-btn" title="تنظیم رمز ثابت" onclick="openPwModal()">
+              <button class="icon-btn" title="کپی رمز متغیر" onclick="copyText(MY_OTP_PW, 'رمز یک‌بارمصرف کپی شد')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="pw-row">
+            <div class="pw-value" id="myOtpPw" onclick="copyText(MY_OTP_PW, 'رمز یک‌بارمصرف کپی شد')">------</div>
+          </div>
+        </div>
+
+        <div class="metric-block" style="border-right-color:#22c55e">
+          <div class="metric-head">
+            <span>رمز ثابت (قبل از ورود ویندوز)</span>
+            <div class="pw-actions">
+              <button class="icon-btn" title="نمایش/مخفی کردن رمز ثابت" onclick="togglePermPw()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+              <button class="icon-btn" title="تنظیم/ویرایش رمز ثابت" onclick="openPwModal()">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
               </button>
             </div>
           </div>
           <div class="pw-row">
-            <div class="pw-value" id="myPw" onclick="copyText(MY_PW, 'رمز کپی شد')">------</div>
+            <div class="pw-value" id="myPermPw" style="font-size:14px;color:#86efac" onclick="copyPermPw()">تنظیم نشده</div>
           </div>
         </div>
 
@@ -577,16 +594,16 @@ pub fn build_ui_html(mode: &str, server_url: &str) -> String {
   </footer>
 </div>
 
-<!-- Password Modal -->
+<!-- Permanent Password Modal -->
 <div id="pwModal" class="modal-bg hidden">
   <div class="modal-box">
-    <h3>تنظیم رمز عبور دسترسی</h3>
-    <p class="muted" style="margin-top:0">می‌توانید یک رمز ثابت برای دسترسی بدون تأیید دستی تعیین کنید یا به رمز یک‌بارمصرف بازگردید.</p>
-    <input id="customPwInput" class="input" type="text" placeholder="حداقل ۴ کاراکتر (یا خالی برای یک‌بارمصرف)" style="direction:ltr;margin-bottom:12px" />
+    <h3>تنظیم رمز ثابت (دائمی)</h3>
+    <p class="muted" style="margin-top:0">این رمز علاوه بر رمز یک‌بارمصرف فعال است و پس از نصب سرویس، حتی پس از روشن شدن ویندوز و قبل از لاگین نیز می‌توانید با آن متصل شوید.</p>
+    <input id="customPwInput" class="input" type="text" placeholder="رمز ثابت (حداقل ۴ کاراکتر)" style="direction:ltr;margin-bottom:12px" onkeydown="if(event.key==='Enter')saveCustomPw()" />
     <div class="row" style="justify-content:flex-end">
-      <button class="btn-sec" onclick="clearCustomPw()">بازگشت به یک‌بارمصرف</button>
+      <button class="btn-sec" onclick="clearCustomPw()">حذف رمز ثابت</button>
       <button class="btn-sec" onclick="document.getElementById('pwModal').classList.add('hidden')">بستن</button>
-      <button class="btn-primary" onclick="saveCustomPw()">ذخیره رمز</button>
+      <button class="btn-primary" onclick="saveCustomPw()">ذخیره رمز ثابت</button>
     </div>
   </div>
 </div>
@@ -665,7 +682,9 @@ pub fn build_ui_html(mode: &str, server_url: &str) -> String {
 let TOKEN = '';
 let CFG_INITIALIZED = false;
 let MY_ID_RAW = '';
-let MY_PW = '';
+let MY_OTP_PW = '';
+let MY_PERM_PW = '';
+let SHOW_PERM_PW = false;
 let RECENT = [];
 let FAVORITES = [];
 let CURRENT_TAB = 'recent';
@@ -756,10 +775,11 @@ function renderStatus(s, forceConfig) {{
     CFG_INITIALIZED = true;
   }}
   MY_ID_RAW = s.public_id || '';
-  MY_PW = s.access_password || '';
+  MY_OTP_PW = s.one_time_password || s.access_password || '';
+  MY_PERM_PW = s.permanent_password || '';
   if (MY_ID_RAW) document.getElementById('myId').textContent = fmtId(MY_ID_RAW);
-  if (MY_PW) document.getElementById('myPw').textContent = MY_PW;
-  document.getElementById('pwLabel').textContent = s.is_permanent_password ? 'رمز ثابت (دائمی)' : 'رمز یک‌بارمصرف';
+  if (MY_OTP_PW) document.getElementById('myOtpPw').textContent = MY_OTP_PW;
+  renderPermPw();
 
   RECENT = s.recent_sessions || [];
   FAVORITES = s.favorites || [];
@@ -820,31 +840,44 @@ async function refreshId() {{
     toast('شناسه به‌روزرسانی شد');
   }} catch (e) {{ toast(e.message); }}
 }}
+function renderPermPw() {{
+  const el = document.getElementById('myPermPw');
+  if (!el) return;
+  if (!MY_PERM_PW) {{ el.textContent = 'تنظیم نشده (کلیک کنید)'; el.style.color = '#94a3b8'; return; }}
+  el.style.color = '#86efac';
+  el.textContent = SHOW_PERM_PW ? MY_PERM_PW : '••••••••';
+}}
+function togglePermPw() {{ SHOW_PERM_PW = !SHOW_PERM_PW; renderPermPw(); }}
+function copyPermPw() {{
+  if (!MY_PERM_PW) {{ openPwModal(); return; }}
+  copyText(MY_PERM_PW, 'رمز ثابت کپی شد');
+}}
 async function rotatePassword() {{
   const r = await fetch('/local/password', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{action:'rotate'}})}});
   if (r.ok) {{ renderStatus(await r.json(), false); toast('رمز یک‌بارمصرف جدید ساخته شد'); }}
 }}
 function openPwModal() {{
-  document.getElementById('customPwInput').value = '';
+  document.getElementById('customPwInput').value = MY_PERM_PW || '';
   document.getElementById('pwModal').classList.remove('hidden');
+  document.getElementById('customPwInput').focus();
 }}
 async function saveCustomPw() {{
   const pw = document.getElementById('customPwInput').value.trim();
   if (!pw) {{ return clearCustomPw(); }}
   if (pw.length < 4) {{ toast('رمز باید حداقل ۴ کاراکتر باشد'); return; }}
-  const r = await fetch('/local/password', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{action:'set', password: pw}})}});
+  const r = await fetch('/local/password', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{action:'set_perm', password: pw}})}});
   if (r.ok) {{
     renderStatus(await r.json(), false);
     document.getElementById('pwModal').classList.add('hidden');
-    toast('رمز ثابت ذخیره شد');
+    toast('رمز ثابت ذخیره شد (رمز یک‌بارمصرف هم فعال است)');
   }}
 }}
 async function clearCustomPw() {{
-  const r = await fetch('/local/password', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{action:'clear'}})}});
+  const r = await fetch('/local/password', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{action:'clear_perm'}})}});
   if (r.ok) {{
     renderStatus(await r.json(), false);
     document.getElementById('pwModal').classList.add('hidden');
-    toast('رمز یک‌بارمصرف فعال شد');
+    toast('رمز ثابت حذف شد');
   }}
 }}
 async function toggleFav(pid, label) {{

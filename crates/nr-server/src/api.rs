@@ -2230,15 +2230,19 @@ fn handle_user_heartbeat(store: &SharedStore, req: &HttpRequest, actor_id: &str)
             break;
         }
     }
-    let pw_hash = body.get_str("access_password_hash").unwrap_or("").to_owned();
+    let otp_hash = body
+        .get_str("one_time_password_hash")
+        .or_else(|| body.get_str("access_password_hash"))
+        .unwrap_or("")
+        .to_owned();
+    let perm_hash = body.get_str("permanent_password_hash").unwrap_or("").to_owned();
+    let clear_perm = body.get_bool("clear_permanent_password").unwrap_or(false);
     upsert_user_device(&mut s, &uid, &dev_uid, &hostname, &dev_ip, now);
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
     let pending = {
         let mut h = hub.lock().unwrap();
-        if !pw_hash.is_empty() {
-            h.set_peer_password_hash(&public_id, &pw_hash);
-        }
+        h.set_peer_password_hashes(&public_id, &otp_hash, &perm_hash, clear_perm);
         h.prune_stale(now);
         h.pending_for_public_id(&public_id)
     };
@@ -2270,7 +2274,13 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
         .unwrap_or(env!("CARGO_PKG_VERSION"))
         .trim();
     let dev_ip = effective_device_ip(req, body.get_str("lan_ip"));
-    let pw_hash = body.get_str("access_password_hash").unwrap_or("").to_owned();
+    let otp_hash = body
+        .get_str("one_time_password_hash")
+        .or_else(|| body.get_str("access_password_hash"))
+        .unwrap_or("")
+        .to_owned();
+    let perm_hash = body.get_str("permanent_password_hash").unwrap_or("").to_owned();
+    let clear_perm = body.get_bool("clear_permanent_password").unwrap_or(false);
     let now = now_unix_secs();
 
     let mut s = store.lock().unwrap();
@@ -2331,9 +2341,10 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
             s.push("devices", dev);
         }
         let _ = s.save();
-        if !pw_hash.is_empty() {
-            s.hub.lock().unwrap().set_peer_password_hash(&public_id, &pw_hash);
-        }
+        s.hub
+            .lock()
+            .unwrap()
+            .set_peer_password_hashes(&public_id, &otp_hash, &perm_hash, clear_perm);
 
         let mut out = Json::obj();
         out.set("public_id", Json::from(public_id));
@@ -2384,9 +2395,10 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
 
         s.audit(None, "guest", "identity.guest_id_assigned", &public_id, &dev_ip, Json::obj());
     let _ = s.save();
-    if !pw_hash.is_empty() {
-        s.hub.lock().unwrap().set_peer_password_hash(&public_id, &pw_hash);
-    }
+    s.hub
+        .lock()
+        .unwrap()
+        .set_peer_password_hashes(&public_id, &otp_hash, &perm_hash, clear_perm);
 
     let mut out = Json::obj();
     out.set("public_id", Json::from(public_id));
@@ -2444,14 +2456,18 @@ fn handle_guest_heartbeat(store: &SharedStore, req: &HttpRequest) -> HttpRespons
             break;
         }
     }
-    let pw_hash = body.get_str("access_password_hash").unwrap_or("").to_owned();
+    let otp_hash = body
+        .get_str("one_time_password_hash")
+        .or_else(|| body.get_str("access_password_hash"))
+        .unwrap_or("")
+        .to_owned();
+    let perm_hash = body.get_str("permanent_password_hash").unwrap_or("").to_owned();
+    let clear_perm = body.get_bool("clear_permanent_password").unwrap_or(false);
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
     let pending = {
         let mut h = hub.lock().unwrap();
-        if !pw_hash.is_empty() {
-            h.set_peer_password_hash(&public_id, &pw_hash);
-        }
+        h.set_peer_password_hashes(&public_id, &otp_hash, &perm_hash, clear_perm);
         h.prune_stale(now);
         h.pending_for_public_id(&public_id)
     };
@@ -5552,6 +5568,66 @@ mod tests {
         ));
         assert_eq!(ok.get_str("state"), Some("active"));
         assert_eq!(ok.get_bool("auto_accepted"), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_passwords_permanent_and_one_time_both_work() {
+        let (store, root_id, dir) = test_store();
+        let otp_hash = sha256_hex(b"otp123");
+        let perm_hash = sha256_hex(b"Permanent#2027");
+        let claim = parse_resp(&handle_claim_device_id(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/devices/claim-id",
+                &format!(
+                    r#"{{"device_uid":"dev-dual-pw-1","hostname":"PC-DUAL","one_time_password_hash":"{otp_hash}","permanent_password_hash":"{perm_hash}"}}"#
+                ),
+            ),
+        ));
+        let pid = claim.get_str("public_id").unwrap().to_owned();
+        let dtok = claim.get_str("device_token").unwrap().to_owned();
+
+        // Both OTP and Permanent password auto-accept independently
+        for pw in ["otp123", "Permanent#2027"] {
+            let r = parse_resp(&handle_request_remote_session(
+                &store,
+                &json_req(
+                    "POST",
+                    "/api/v1/sessions/request",
+                    &format!(r#"{{"target_public_id":"{pid}","access_password":"{pw}"}}"#),
+                ),
+                &root_id,
+                "root_admin",
+            ));
+            assert_eq!(r.get_str("state"), Some("active"));
+            assert_eq!(r.get_bool("auto_accepted"), Some(true));
+        }
+
+        // Background service heartbeat with only permanent_password_hash does NOT erase OTP!
+        let _ = handle_guest_heartbeat(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/devices/guest-heartbeat",
+                &format!(
+                    r#"{{"device_uid":"dev-dual-pw-1","device_token":"{dtok}","permanent_password_hash":"{perm_hash}"}}"#
+                ),
+            ),
+        );
+        let r_otp = parse_resp(&handle_request_remote_session(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/request",
+                &format!(r#"{{"target_public_id":"{pid}","access_password":"otp123"}}"#),
+            ),
+            &root_id,
+            "root_admin",
+        ));
+        assert_eq!(r_otp.get_bool("auto_accepted"), Some(true));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -48,18 +48,42 @@ pub struct LiveSession {
 #[derive(Default)]
 pub struct SessionHub {
     pub sessions: HashMap<String, LiveSession>,
-    /// In-memory SHA-256 hex hash of each peer's current One-Time / Permanent password.
-    pub peer_password_hashes: HashMap<String, String>,
+    /// In-memory SHA-256 hex hash of each peer's current One-Time (variable) password.
+    pub peer_otp_hashes: HashMap<String, String>,
+    /// In-memory SHA-256 hex hash of each peer's Permanent (unattended / pre-login) password.
+    pub peer_perm_hashes: HashMap<String, String>,
 }
 
 impl SessionHub {
-    pub fn set_peer_password_hash(&mut self, public_id: &str, hash_hex: &str) {
-        let h = hash_hex.trim().to_ascii_lowercase();
+    fn is_valid_sha256_hex(raw: &str) -> Option<String> {
+        let h = raw.trim().to_ascii_lowercase();
+        if h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+            Some(h)
+        } else {
+            None
+        }
+    }
+
+    /// Update one-time and/or permanent password hashes for a peer.
+    /// Empty string leaves the existing hash untouched (so background service won't erase
+    /// the GUI's variable OTP and the GUI won't erase a saved permanent password unless `clear_perm` is set).
+    pub fn set_peer_password_hashes(
+        &mut self,
+        public_id: &str,
+        otp_hash: &str,
+        perm_hash: &str,
+        clear_perm: bool,
+    ) {
         if public_id.is_empty() {
             return;
         }
-        if h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) {
-            self.peer_password_hashes.insert(public_id.to_owned(), h);
+        if let Some(h) = Self::is_valid_sha256_hex(otp_hash) {
+            self.peer_otp_hashes.insert(public_id.to_owned(), h);
+        }
+        if clear_perm {
+            self.peer_perm_hashes.remove(public_id);
+        } else if let Some(h) = Self::is_valid_sha256_hex(perm_hash) {
+            self.peer_perm_hashes.insert(public_id.to_owned(), h);
         }
     }
 
@@ -67,11 +91,18 @@ impl SessionHub {
         if raw_password.is_empty() {
             return false;
         }
-        let Some(stored) = self.peer_password_hashes.get(public_id) else {
-            return false;
-        };
         let got = nr_crypto::sha256::sha256_hex(raw_password.as_bytes());
-        nr_crypto::constant_time_eq(stored.as_bytes(), got.as_bytes())
+        let ok_perm = self
+            .peer_perm_hashes
+            .get(public_id)
+            .map(|stored| nr_crypto::constant_time_eq(stored.as_bytes(), got.as_bytes()))
+            .unwrap_or(false);
+        let ok_otp = self
+            .peer_otp_hashes
+            .get(public_id)
+            .map(|stored| nr_crypto::constant_time_eq(stored.as_bytes(), got.as_bytes()))
+            .unwrap_or(false);
+        ok_perm || ok_otp
     }
 
     pub fn prune_stale(&mut self, now: u64) {

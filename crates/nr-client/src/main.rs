@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! NR Desktop Client launcher (supports both User Mode and Admin Mode).
 //!
 //! Serves a rich RTL Persian desktop UI on a loopback port and launches it
@@ -60,22 +61,30 @@ struct ClientState {
     auth_email: Option<String>,
     auth_role: Option<String>,
     one_time_password: String,
+    clear_perm_pending: bool,
 }
 
 impl ClientState {
-    fn effective_password(&self) -> (String, bool) {
-        if let Some(perm) = self.cfg.get_str("permanent_password") {
-            let p = perm.trim();
-            if p.len() >= 4 {
-                return (p.to_owned(), true);
-            }
-        }
-        (self.one_time_password.clone(), false)
+    fn permanent_password(&self) -> String {
+        self.cfg
+            .get_str("permanent_password")
+            .map(|s| s.trim())
+            .filter(|s| s.len() >= 4)
+            .unwrap_or("")
+            .to_owned()
     }
 
-    fn access_password_hash(&self) -> String {
-        let (pw, _) = self.effective_password();
-        nr_crypto::sha256::sha256_hex(pw.as_bytes())
+    fn one_time_password_hash(&self) -> String {
+        nr_crypto::sha256::sha256_hex(self.one_time_password.as_bytes())
+    }
+
+    fn permanent_password_hash(&self) -> String {
+        let p = self.permanent_password();
+        if p.is_empty() {
+            String::new()
+        } else {
+            nr_crypto::sha256::sha256_hex(p.as_bytes())
+        }
     }
 
     fn record_recent(&mut self, pid: &str, protocol: &str) {
@@ -108,10 +117,14 @@ impl ClientState {
     }
 
     fn save(&self) {
+        let content = self.cfg.to_pretty_string();
         let tmp = self.config_path.with_extension("json.tmp");
-        if fs::write(&tmp, self.cfg.to_pretty_string()).is_ok() {
+        if fs::write(&tmp, &content).is_ok() {
             let _ = fs::remove_file(&self.config_path);
             let _ = fs::rename(&tmp, &self.config_path);
+        } else {
+            // Direct overwrite fallback when directory restricts new .tmp files (e.g. shared Program Files config.json)
+            let _ = fs::write(&self.config_path, &content);
         }
     }
 
@@ -170,7 +183,12 @@ fn config_path() -> PathBuf {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     let candidate = exe_dir.join("config.json");
-    // In portable mode use exe_dir/config.json; if read-only (e.g. Program Files as non-admin), use %LOCALAPPDATA%\NR\config.json
+    // Prefer shared config.json next to exe if writable (covers both portable mode and installed Program Files config.json with Users:M)
+    if candidate.exists() {
+        if fs::OpenOptions::new().write(true).open(&candidate).is_ok() {
+            return candidate;
+        }
+    }
     let probe = exe_dir.join(".nr_write_probe");
     if fs::write(&probe, b"").is_ok() {
         let _ = fs::remove_file(&probe);
@@ -398,14 +416,15 @@ fn hostname_str() -> String {
 }
 
 fn claim_device_id(state: &Arc<Mutex<ClientState>>) -> Result<Json, String> {
-    let (server_url, insecure, device_uid, device_token, pw_hash) = {
+    let (server_url, insecure, device_uid, device_token, otp_hash, perm_hash) = {
         let st = state.lock().unwrap();
         (
             st.server_url(),
             st.allow_insecure_tls(),
             st.device_uid(),
             st.device_token(),
-            st.access_password_hash(),
+            st.one_time_password_hash(),
+            st.permanent_password_hash(),
         )
     };
     let mut payload = Json::obj();
@@ -416,7 +435,10 @@ fn claim_device_id(state: &Arc<Mutex<ClientState>>) -> Result<Json, String> {
     payload.set("hostname", Json::from(hostname_str()));
     payload.set("os_name", Json::from(if cfg!(windows) { "Windows" } else { "Linux" }));
     payload.set("client_version", Json::from(env!("CARGO_PKG_VERSION")));
-    payload.set("access_password_hash", Json::from(pw_hash));
+    payload.set("one_time_password_hash", Json::from(otp_hash));
+    if !perm_hash.is_empty() {
+        payload.set("permanent_password_hash", Json::from(perm_hash));
+    }
     let lan_ip = detect_lan_ip(&server_url);
     if !lan_ip.is_empty() {
         payload.set("lan_ip", Json::from(lan_ip));
@@ -492,15 +514,19 @@ fn detect_lan_ip(server_url: &str) -> String {
 }
 
 fn send_heartbeat(state: &Arc<Mutex<ClientState>>) {
-    let (server_url, insecure, device_uid, device_token, auth_token, pw_hash) = {
-        let st = state.lock().unwrap();
+    let (server_url, insecure, device_uid, device_token, auth_token, otp_hash, perm_hash, clear_perm) = {
+        let mut st = state.lock().unwrap();
+        let cp = st.clear_perm_pending;
+        st.clear_perm_pending = false;
         (
             st.server_url(),
             st.allow_insecure_tls(),
             st.device_uid(),
             st.device_token(),
             st.auth_token.clone(),
-            st.access_password_hash(),
+            st.one_time_password_hash(),
+            st.permanent_password_hash(),
+            cp,
         )
     };
     let lan_ip = detect_lan_ip(&server_url);
@@ -511,7 +537,12 @@ fn send_heartbeat(state: &Arc<Mutex<ClientState>>) {
         let mut payload = Json::obj();
         payload.set("device_uid", Json::from(device_uid));
         payload.set("hostname", Json::from(hostname_str()));
-        payload.set("access_password_hash", Json::from(pw_hash));
+        payload.set("one_time_password_hash", Json::from(otp_hash));
+        if clear_perm {
+            payload.set("clear_permanent_password", Json::from(true));
+        } else if !perm_hash.is_empty() {
+            payload.set("permanent_password_hash", Json::from(perm_hash));
+        }
         if !lan_ip.is_empty() {
             payload.set("lan_ip", Json::from(lan_ip));
         }
@@ -580,7 +611,12 @@ fn send_heartbeat(state: &Arc<Mutex<ClientState>>) {
     let mut payload = Json::obj();
     payload.set("device_uid", Json::from(device_uid));
     payload.set("device_token", Json::from(device_token));
-    payload.set("access_password_hash", Json::from(pw_hash));
+    payload.set("one_time_password_hash", Json::from(otp_hash));
+    if clear_perm {
+        payload.set("clear_permanent_password", Json::from(true));
+    } else if !perm_hash.is_empty() {
+        payload.set("permanent_password_hash", Json::from(perm_hash));
+    }
     if !lan_ip.is_empty() {
         payload.set("lan_ip", Json::from(lan_ip));
     }
@@ -913,6 +949,49 @@ fn main() {
         }
         return;
     }
+    if let Some(pos) = args.iter().position(|a| a == "--host-session") {
+        // Headless unattended host runner spawned by NRRemoteService inside active console/Winlogon session
+        let sid = args.get(pos + 1).cloned().unwrap_or_default();
+        let tok = args.get(pos + 2).cloned().unwrap_or_default();
+        let quality = args.get(pos + 3).cloned().unwrap_or_else(|| "balanced".to_owned());
+        let protocol = args.get(pos + 4).cloned().unwrap_or_else(|| "video_stream".to_owned());
+        if !sid.is_empty() && !tok.is_empty() {
+            desktop::init_dpi_awareness();
+            let cfg_path = config_path();
+            let cfg = load_or_init_config(&cfg_path);
+            let st = Arc::new(Mutex::new(ClientState {
+                config_path: cfg_path,
+                cfg,
+                presence: "live".to_owned(),
+                last_error: String::new(),
+                pending_sessions: Vec::new(),
+                active_share: None,
+                active_viewer: None,
+                share_status: String::new(),
+                auth_token: None,
+                auth_public_id: None,
+                auth_email: None,
+                auth_role: None,
+                one_time_password: gen_one_time_password(),
+                clear_perm_pending: false,
+            }));
+            start_host_share(Arc::clone(&st), sid.clone(), tok, quality, protocol);
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                let active = st
+                    .lock()
+                    .unwrap()
+                    .active_share
+                    .as_ref()
+                    .map(|a| a.session_id == sid)
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+        }
+        return;
+    }
 
     desktop::init_dpi_awareness();
     let cfg_path = config_path();
@@ -957,6 +1036,7 @@ fn main() {
         auth_email: None,
         auth_role: None,
         one_time_password: gen_one_time_password(),
+        clear_perm_pending: false,
     }));
     state.lock().unwrap().save();
 
@@ -1021,9 +1101,12 @@ fn status_json(state: &Arc<Mutex<ClientState>>) -> Json {
             o.set("share_p2p", ps.status_json());
         }
     }
-    let (pw, is_perm) = st.effective_password();
-    o.set("access_password", Json::from(pw));
-    o.set("is_permanent_password", Json::from(is_perm));
+    let perm_pw = st.permanent_password();
+    o.set("one_time_password", Json::from(st.one_time_password.clone()));
+    o.set("permanent_password", Json::from(perm_pw.clone()));
+    o.set("has_permanent_password", Json::from(!perm_pw.is_empty()));
+    o.set("access_password", Json::from(st.one_time_password.clone()));
+    o.set("is_permanent_password", Json::from(false));
     o.set(
         "recent_sessions",
         st.cfg
@@ -1050,9 +1133,12 @@ fn status_json(state: &Arc<Mutex<ClientState>>) -> Json {
 }
 
 fn client_service_worker(stop: &AtomicBool) {
+    use std::collections::HashSet;
     let cfg_path = config_path();
+    let cur_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nr-client.exe"));
+    let mut spawned: HashSet<String> = HashSet::new();
     while !stop.load(Ordering::SeqCst) {
-        let cfg = load_or_init_config(&cfg_path);
+        let mut cfg = load_or_init_config(&cfg_path);
         let server_url = cfg
             .get_str("server_url")
             .unwrap_or(DEFAULT_SERVER_URL)
@@ -1061,21 +1147,72 @@ fn client_service_worker(stop: &AtomicBool) {
         let insecure = cfg.get_bool("allow_insecure_tls").unwrap_or(false);
         let duid = cfg.get_str("device_uid").unwrap_or("").to_owned();
         let dtok = cfg.get_str("device_token").unwrap_or("").to_owned();
-        let perm_pw = cfg.get_str("permanent_password").unwrap_or("").to_owned();
-        if !duid.is_empty() && !dtok.is_empty() {
+        let perm_pw = cfg.get_str("permanent_password").unwrap_or("").trim().to_owned();
+        let perm_hash = if perm_pw.len() >= 4 {
+            nr_crypto::sha256::sha256_hex(perm_pw.as_bytes())
+        } else {
+            String::new()
+        };
+
+        if dtok.is_empty() && !duid.is_empty() {
+            let mut claim = Json::obj();
+            claim.set("device_uid", Json::from(duid.as_str()));
+            claim.set("hostname", Json::from(hostname_str()));
+            claim.set("os_name", Json::from("Windows"));
+            claim.set("client_version", Json::from(env!("CARGO_PKG_VERSION")));
+            if !perm_hash.is_empty() {
+                claim.set("permanent_password_hash", Json::from(perm_hash.as_str()));
+            }
+            let url = format!("{server_url}/api/v1/devices/claim-id");
+            if let Ok((st, resp)) = curl_request("POST", &url, None, Some(&claim.to_json_string()), insecure) {
+                if st == 200 || st == 201 {
+                    if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
+                        if let Some(pid) = j.get_str("public_id") {
+                            cfg.set("public_id", Json::from(pid));
+                        }
+                        if let Some(t) = j.get_str("device_token").filter(|s| !s.is_empty()) {
+                            cfg.set("device_token", Json::from(t));
+                        }
+                        let _ = fs::write(&cfg_path, cfg.to_pretty_string());
+                    }
+                }
+            }
+        } else if !duid.is_empty() && !dtok.is_empty() {
             let mut body = Json::obj();
             body.set("device_uid", Json::from(duid.as_str()));
             body.set("device_token", Json::from(dtok.as_str()));
-            if perm_pw.len() >= 4 {
-                body.set(
-                    "access_password_hash",
-                    Json::from(nr_crypto::sha256::sha256_hex(perm_pw.as_bytes())),
-                );
+            if !perm_hash.is_empty() {
+                body.set("permanent_password_hash", Json::from(perm_hash.as_str()));
             }
             let url = format!("{server_url}/api/v1/devices/guest-heartbeat");
-            let _ = curl_request("POST", &url, None, Some(&body.to_json_string()), insecure);
+            if let Ok((200, resp)) = curl_request("POST", &url, None, Some(&body.to_json_string()), insecure) {
+                if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
+                    if let Some(pending) = j.get("pending_sessions").and_then(Json::as_array) {
+                        for p in pending {
+                            if !p.get_bool("auto_accepted").unwrap_or(false) {
+                                continue;
+                            }
+                            let sid = p.get_str("session_id").unwrap_or("");
+                            let tok = p.get_str("supportee_token").unwrap_or("");
+                            let q = p.get_str("quality").unwrap_or("balanced");
+                            let pr = p.get_str("protocol").unwrap_or("video_stream");
+                            if sid.is_empty() || tok.is_empty() || spawned.contains(sid) {
+                                continue;
+                            }
+                            let args = format!("--host-session {sid} {tok} {q} {pr}");
+                            let exe_s = cur_exe.display().to_string();
+                            if nr_core::win_service::spawn_in_active_console_session(&exe_s, &args).is_ok() {
+                                spawned.insert(sid.to_owned());
+                                if spawned.len() > 200 {
+                                    spawned.clear();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        for _ in 0..10 {
+        for _ in 0..6 {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
@@ -1112,11 +1249,17 @@ fn perform_self_install() -> Result<(), String> {
         let _ = fs::copy(&src_agent, &dest_agent);
     }
 
-    // Preserve portable config.json into installed folder
+    // Preserve portable config.json into installed folder & allow standard users to update shared config
     let src_cfg = cur_dir.join("config.json");
     let dest_cfg = install_dir.join("config.json");
     if src_cfg.exists() && src_cfg != dest_cfg {
         let _ = fs::copy(&src_cfg, &dest_cfg);
+    }
+    #[cfg(windows)]
+    if dest_cfg.exists() {
+        let mut ic = Command::new("icacls");
+        apply_no_window(&mut ic);
+        let _ = ic.args([&dest_cfg.display().to_string(), "/grant", "*S-1-5-32-545:M"]).status();
     }
 
     let svc_bin = if dest_svc.exists() {
@@ -1321,18 +1464,19 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                 {
                     let mut st = state.lock().unwrap();
                     match action {
-                        "set" => {
+                        "set" | "set_perm" => {
                             let pw = b.get_str("password").unwrap_or("").trim();
                             if pw.len() >= 4 {
                                 st.cfg.set("permanent_password", Json::from(pw));
+                                st.clear_perm_pending = false;
                                 st.save();
                             }
                         }
-                        "clear" => {
+                        "clear" | "clear_perm" => {
                             if let Json::Object(ref mut m) = st.cfg {
                                 m.remove("permanent_password");
                             }
-                            st.one_time_password = gen_one_time_password();
+                            st.clear_perm_pending = true;
                             st.save();
                         }
                         _ => {

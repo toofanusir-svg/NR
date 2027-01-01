@@ -217,11 +217,66 @@ fn rollback(cfg_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn curl_post_json(url: &str, body_json: &str, allow_insecure_tls: bool) -> Result<(u16, Vec<u8>), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut cmd = Command::new("curl");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(["-sS", "-L", "--max-time", "10"]);
+    if allow_insecure_tls {
+        cmd.arg("-k");
+    }
+    cmd.args([
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        "@-",
+        "-w",
+        "\n%{http_code}",
+        url,
+    ]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body_json.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let raw = out.stdout;
+    let split = raw.iter().rposition(|&b| b == b'\n');
+    let (body, code_b) = match split {
+        Some(pos) => (&raw[..pos], &raw[pos + 1..]),
+        None => (&raw[..0], &raw[..]),
+    };
+    let status: u16 = String::from_utf8_lossy(code_b)
+        .trim()
+        .parse()
+        .map_err(|_| "invalid HTTP status".to_owned())?;
+    Ok((status, body.to_vec()))
+}
+
 fn service_worker(stop: &std::sync::atomic::AtomicBool) {
+    use std::collections::HashSet;
     use std::sync::atomic::Ordering;
     let cfg_path = default_config_path();
+    let client_exe = cfg_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(if cfg!(windows) { "nr-client.exe" } else { "nr-client" });
+    let mut spawned: HashSet<String> = HashSet::new();
+
     while !stop.load(Ordering::SeqCst) {
-        let cfg = load_or_create_config(&cfg_path);
+        let mut cfg = load_or_create_config(&cfg_path);
         let server_url = cfg
             .get_str("server_url")
             .unwrap_or(DEFAULT_SERVER_URL)
@@ -230,33 +285,76 @@ fn service_worker(stop: &std::sync::atomic::AtomicBool) {
         let insecure = cfg.get_bool("allow_insecure_tls").unwrap_or(false);
         let duid = cfg.get_str("device_uid").unwrap_or("").to_owned();
         let dtok = cfg.get_str("device_token").unwrap_or("").to_owned();
-        if !duid.is_empty() && !dtok.is_empty() {
+        let perm_pw = cfg.get_str("permanent_password").unwrap_or("").trim().to_owned();
+        let perm_hash = if perm_pw.len() >= 4 {
+            sha256_hex(perm_pw.as_bytes())
+        } else {
+            String::new()
+        };
+
+        // Ensure device has a persistent 12-digit ID & token even if booted before any user logs in
+        if dtok.is_empty() && !duid.is_empty() {
+            let mut claim = Json::obj();
+            claim.set("device_uid", Json::from(duid.as_str()));
+            claim.set("hostname", Json::from(std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_owned())));
+            claim.set("os_name", Json::from("Windows"));
+            claim.set("client_version", Json::from(env!("CARGO_PKG_VERSION")));
+            if !perm_hash.is_empty() {
+                claim.set("permanent_password_hash", Json::from(perm_hash.as_str()));
+            }
+            let url = format!("{server_url}/api/v1/devices/claim-id");
+            if let Ok((st, resp)) = curl_post_json(&url, &claim.to_json_string(), insecure) {
+                if st == 200 || st == 201 {
+                    if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
+                        if let Some(pid) = j.get_str("public_id") {
+                            cfg.set("public_id", Json::from(pid));
+                        }
+                        if let Some(t) = j.get_str("device_token").filter(|s| !s.is_empty()) {
+                            cfg.set("device_token", Json::from(t));
+                        }
+                        let _ = fs::write(&cfg_path, cfg.to_pretty_string());
+                    }
+                }
+            }
+        } else if !duid.is_empty() && !dtok.is_empty() {
             let mut body = Json::obj();
             body.set("device_uid", Json::from(duid.as_str()));
             body.set("device_token", Json::from(dtok.as_str()));
+            if !perm_hash.is_empty() {
+                body.set("permanent_password_hash", Json::from(perm_hash.as_str()));
+            }
             let url = format!("{server_url}/api/v1/devices/guest-heartbeat");
-            let mut cmd = Command::new("curl");
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
+            if let Ok((200, resp)) = curl_post_json(&url, &body.to_json_string(), insecure) {
+                if let Ok(j) = json::parse(&String::from_utf8_lossy(&resp)) {
+                    if let Some(pending) = j.get("pending_sessions").and_then(Json::as_array) {
+                        for p in pending {
+                            if !p.get_bool("auto_accepted").unwrap_or(false) {
+                                continue;
+                            }
+                            let sid = p.get_str("session_id").unwrap_or("");
+                            let tok = p.get_str("supportee_token").unwrap_or("");
+                            let q = p.get_str("quality").unwrap_or("balanced");
+                            let pr = p.get_str("protocol").unwrap_or("video_stream");
+                            if sid.is_empty() || tok.is_empty() || spawned.contains(sid) {
+                                continue;
+                            }
+                            if client_exe.exists() {
+                                let args = format!("--host-session {sid} {tok} {q} {pr}");
+                                let exe_s = client_exe.display().to_string();
+                                if nr_core::win_service::spawn_in_active_console_session(&exe_s, &args).is_ok() {
+                                    spawned.insert(sid.to_owned());
+                                    if spawned.len() > 200 {
+                                        spawned.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            cmd.args(["-sS", "--max-time", "8"]);
-            if insecure {
-                cmd.arg("-k");
-            }
-            cmd.args([
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &body.to_json_string(),
-                &url,
-            ]);
-            let _ = cmd.output();
         }
-        for _ in 0..10 {
+
+        for _ in 0..6 {
             if stop.load(Ordering::SeqCst) {
                 break;
             }

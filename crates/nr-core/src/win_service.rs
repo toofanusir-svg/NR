@@ -652,3 +652,197 @@ pub fn run_as_windows_service(worker: fn(&std::sync::atomic::AtomicBool)) -> Res
 pub fn run_as_windows_service(_worker: fn(&std::sync::atomic::AtomicBool)) -> Result<(), String> {
     Err("Windows SCM is only available on Windows.".to_owned())
 }
+
+/// Spawn `exe_path` with `args_str` inside the active Windows console session
+/// (works even on the Windows lock/login screen before any user signs in!).
+/// Must be called from a `LocalSystem` Windows Service process.
+pub fn spawn_in_active_console_session(exe_path: &str, args_str: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        use std::ffi::c_void;
+
+        const TOKEN_DUPLICATE: u32 = 0x0002;
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+        const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+        const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        const SECURITY_IDENTIFICATION: i32 = 1;
+        const TOKEN_PRIMARY: i32 = 1;
+        const TOKEN_SESSION_ID_CLASS: i32 = 12;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+
+        #[repr(C)]
+        struct StartupInfoW {
+            cb: u32,
+            lp_reserved: *mut u16,
+            lp_desktop: *mut u16,
+            lp_title: *mut u16,
+            dw_x: u32,
+            dw_y: u32,
+            dw_x_size: u32,
+            dw_y_size: u32,
+            dw_x_count_chars: u32,
+            dw_y_count_chars: u32,
+            dw_fill_attribute: u32,
+            dw_flags: u32,
+            w_show_window: u16,
+            cb_reserved2: u16,
+            lp_reserved2: *mut u8,
+            h_std_input: *mut c_void,
+            h_std_output: *mut c_void,
+            h_std_error: *mut c_void,
+        }
+
+        #[repr(C)]
+        struct ProcessInformation {
+            h_process: *mut c_void,
+            h_thread: *mut c_void,
+            dw_process_id: u32,
+            dw_thread_id: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WTSGetActiveConsoleSessionId() -> u32;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenProcessToken(
+                process_handle: *mut c_void,
+                desired_access: u32,
+                token_handle: *mut *mut c_void,
+            ) -> i32;
+            fn DuplicateTokenEx(
+                h_existing_token: *mut c_void,
+                dw_desired_access: u32,
+                lp_token_attributes: *const c_void,
+                impersonation_level: i32,
+                token_type: i32,
+                ph_new_token: *mut *mut c_void,
+            ) -> i32;
+            fn SetTokenInformation(
+                token_handle: *mut c_void,
+                token_information_class: i32,
+                token_information: *const c_void,
+                token_information_length: u32,
+            ) -> i32;
+            fn CreateProcessAsUserW(
+                h_token: *mut c_void,
+                lp_application_name: *const u16,
+                lp_command_line: *mut u16,
+                lp_process_attributes: *const c_void,
+                lp_thread_attributes: *const c_void,
+                b_inherit_handles: i32,
+                dw_creation_flags: u32,
+                lp_environment: *const c_void,
+                lp_current_directory: *const u16,
+                lp_startup_info: *const StartupInfoW,
+                lp_process_information: *mut ProcessInformation,
+            ) -> i32;
+        }
+
+        let session_id = WTSGetActiveConsoleSessionId();
+        if session_id == 0xFFFF_FFFF {
+            return Err("No active console session".to_owned());
+        }
+
+        let mut h_tok: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY,
+            &mut h_tok,
+        ) == 0
+        {
+            return Err("OpenProcessToken failed".to_owned());
+        }
+
+        let mut h_dup: *mut c_void = std::ptr::null_mut();
+        if DuplicateTokenEx(
+            h_tok,
+            MAXIMUM_ALLOWED,
+            std::ptr::null(),
+            SECURITY_IDENTIFICATION,
+            TOKEN_PRIMARY,
+            &mut h_dup,
+        ) == 0
+        {
+            CloseHandle(h_tok);
+            return Err("DuplicateTokenEx failed".to_owned());
+        }
+        CloseHandle(h_tok);
+
+        if SetTokenInformation(
+            h_dup,
+            TOKEN_SESSION_ID_CLASS,
+            (&session_id as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+        {
+            CloseHandle(h_dup);
+            return Err("SetTokenInformation(TokenSessionId) failed".to_owned());
+        }
+
+        let mut desktop = to_wide("winsta0\\default");
+        let work_dir = std::path::Path::new(exe_path)
+            .parent()
+            .map(|p| to_wide(&p.display().to_string()));
+        let mut cmd_line = to_wide(&format!("\"{exe_path}\" {args_str}"));
+
+        let si = StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoW>() as u32,
+            lp_reserved: std::ptr::null_mut(),
+            lp_desktop: desktop.as_mut_ptr(),
+            lp_title: std::ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: 0,
+            w_show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: std::ptr::null_mut(),
+            h_std_input: std::ptr::null_mut(),
+            h_std_output: std::ptr::null_mut(),
+            h_std_error: std::ptr::null_mut(),
+        };
+        let mut pi = ProcessInformation {
+            h_process: std::ptr::null_mut(),
+            h_thread: std::ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+
+        let ok = CreateProcessAsUserW(
+            h_dup,
+            std::ptr::null(),
+            cmd_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            std::ptr::null(),
+            work_dir.as_ref().map(|w| w.as_ptr()).unwrap_or(std::ptr::null()),
+            &si,
+            &mut pi,
+        );
+        CloseHandle(h_dup);
+        if ok == 0 {
+            return Err(format!("CreateProcessAsUserW failed (error {})", win_scm::GetLastError()));
+        }
+        CloseHandle(pi.h_thread);
+        CloseHandle(pi.h_process);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_path, args_str);
+        Err("Windows-only".to_owned())
+    }
+}

@@ -118,6 +118,9 @@ mod win {
     extern "system" {
         fn SetProcessDPIAware() -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
+        fn SetThreadDesktop(h_desktop: *mut c_void) -> i32;
+        fn CloseDesktop(h_desktop: *mut c_void) -> i32;
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
@@ -246,7 +249,20 @@ mod win {
         }
     }
 
+    fn switch_to_input_desktop() {
+        // Follows active desktop seamlessly: user Desktop, Winlogon (login/lock screen), or UAC prompt
+        const DESKTOP_ALL_ACCESS: u32 = 0x000F_01FF;
+        unsafe {
+            let h = OpenInputDesktop(0, 0, DESKTOP_ALL_ACCESS);
+            if !h.is_null() {
+                let _ = SetThreadDesktop(h);
+                let _ = CloseDesktop(h);
+            }
+        }
+    }
+
     pub fn capture_screen_jpeg(max_width: i32, jpeg_quality: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        switch_to_input_desktop();
         ensure_gdiplus()?;
         unsafe {
             let (vx, vy, src_w, src_h) = virtual_rect();
@@ -350,6 +366,7 @@ mod win {
 
     pub fn inject_input_event(ev: &Json) {
         init_dpi_awareness();
+        switch_to_input_desktop();
         let kind = ev.get_str("type").unwrap_or("");
         unsafe {
             let (vx, vy, vw, vh) = virtual_rect();
