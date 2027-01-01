@@ -9,7 +9,7 @@ use std::process::Command;
 
 const DEFAULT_SERVER_URL: &str = match option_env!("NR_DEFAULT_SERVER_URL") {
     Some(v) => v,
-    None => "https://172.18.102.9",
+    None => "https://192.168.0.1:4444",
 };
 
 fn curl_get(url: &str, allow_insecure_tls: bool) -> Result<(u16, Vec<u8>), String> {

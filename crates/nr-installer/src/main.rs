@@ -47,7 +47,7 @@ fn main() {
     }
 
     let mut install_dir: Option<PathBuf> = None;
-    let default_server = option_env!("NR_DEFAULT_SERVER_URL").unwrap_or("https://172.18.102.9");
+    let default_server = option_env!("NR_DEFAULT_SERVER_URL").unwrap_or("https://192.168.0.1:4444");
     let mut server_url = default_server.to_owned();
     let mut server_url_set = false;
     let mut allow_insecure_tls: Option<bool> = None;
@@ -124,12 +124,37 @@ fn main() {
     }
 
     let cfg_path = target_dir.join("config.json");
+    // If a config.json sits beside the installer executable, import/copy it into the install directory!
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let mut imported_sibling_cfg = false;
+    if let Some(ref ed) = exe_dir {
+        let sibling_cfg = ed.join("config.json");
+        if sibling_cfg.exists() && sibling_cfg != cfg_path {
+            if let Ok(raw) = fs::read_to_string(&sibling_cfg) {
+                let clean = raw.trim_start_matches('\u{feff}');
+                if nr_proto::json::parse(clean).is_ok() {
+                    let _ = fs::write(&cfg_path, clean.as_bytes());
+                    imported_sibling_cfg = true;
+                    if !silent {
+                        println!("  [+] Imported config.json from installer folder -> {}", cfg_path.display());
+                    }
+                }
+            }
+        }
+    }
+
     let mut cfg = fs::read_to_string(&cfg_path)
         .ok()
         .and_then(|raw| nr_proto::json::parse(&raw).ok())
         .unwrap_or_else(Json::obj);
     cfg.set("mode", Json::from(mode.as_str()));
-    if server_url_set || cfg.get_str("server_url").unwrap_or("").is_empty() || cfg.get_str("server_url") == Some("http://127.0.0.1:8080") {
+    if server_url_set
+        || (!imported_sibling_cfg
+            && (cfg.get_str("server_url").unwrap_or("").is_empty()
+                || cfg.get_str("server_url") == Some("http://127.0.0.1:8080")))
+    {
         cfg.set("server_url", Json::from(server_url.as_str()));
     }
     if cfg.get_str("device_uid").unwrap_or("").is_empty() {
@@ -148,6 +173,12 @@ fn main() {
         cfg.set("allow_insecure_tls", Json::from(false));
     }
     let _ = fs::write(&cfg_path, cfg.to_pretty_string());
+    #[cfg(windows)]
+    {
+        let _ = Command::new("icacls")
+            .args([&cfg_path.display().to_string(), "/grant", "*S-1-5-32-545:M"])
+            .output();
+    }
 
     if register_service {
         let svc = target_dir.join(if cfg!(windows) { "nr-service.exe" } else { "nr-service" });
@@ -162,9 +193,10 @@ fn main() {
         let shortcut_name = if mode == "admin" { "NR Admin.lnk" } else { "NR User.lnk" };
         let target_exe = target_dir.join(exe_name);
         let ps = format!(
-            "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\{shortcut_name}'); $s.TargetPath='{}'; $s.Arguments='--mode {mode}'; $s.WorkingDirectory='{}'; $s.Save()",
+            "$ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\{shortcut_name}'); $s.TargetPath='{}'; $s.Arguments='--mode {mode}'; $s.WorkingDirectory='{}'; $s.IconLocation='{},0'; $s.Save()",
             target_exe.display(),
-            target_dir.display()
+            target_dir.display(),
+            target_exe.display()
         );
         let _ = Command::new("powershell").args(["-NoProfile", "-Command", &ps]).status();
     }

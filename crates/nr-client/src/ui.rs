@@ -558,7 +558,12 @@ pub fn build_ui_html(mode: &str, server_url: &str) -> String {
           <div class="panel-card">
             <h3>تنظیمات سرور اختصاصی</h3>
             <div class="row" style="margin-bottom:10px">
-              <input id="cfgServer" class="input" style="max-width:320px;direction:ltr" placeholder="https://172.18.102.9" />
+              <select id="cfgScheme" style="width:92px;direction:ltr">
+                <option value="https">https</option>
+                <option value="http">http</option>
+              </select>
+              <input id="cfgHost" class="input" style="max-width:220px;direction:ltr" placeholder="192.168.0.1" />
+              <input id="cfgPort" class="input" style="max-width:96px;direction:ltr" placeholder="4444" value="4444" />
               <button class="btn-primary" onclick="saveConfig()">ذخیره و اتصال</button>
             </div>
             <label class="muted" style="display:flex;gap:8px;align-items:center;cursor:pointer">
@@ -770,7 +775,17 @@ function renderActiveList() {{
 
 function renderStatus(s, forceConfig) {{
   if (!CFG_INITIALIZED || forceConfig) {{
-    document.getElementById('cfgServer').value = s.server_url || '';
+    const raw = (s.server_url || 'https://192.168.0.1:4444').trim();
+    try {{
+      const u = new URL(raw.includes('://') ? raw : ('https://' + raw));
+      document.getElementById('cfgScheme').value = (u.protocol === 'http:') ? 'http' : 'https';
+      document.getElementById('cfgHost').value = u.hostname || '192.168.0.1';
+      document.getElementById('cfgPort').value = u.port || '4444';
+    }} catch {{
+      document.getElementById('cfgScheme').value = 'https';
+      document.getElementById('cfgHost').value = '192.168.0.1';
+      document.getElementById('cfgPort').value = '4444';
+    }}
     document.getElementById('cfgInsecure').checked = !!s.allow_insecure_tls;
     CFG_INITIALIZED = true;
   }}
@@ -916,9 +931,13 @@ async function uninstallService() {{
 async function saveConfig() {{
   const out = document.getElementById('cfgOut');
   out.className = 'warn'; out.textContent = 'در حال ذخیره...';
+  const scheme = document.getElementById('cfgScheme').value || 'https';
+  const host = (document.getElementById('cfgHost').value || '192.168.0.1').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const port = (document.getElementById('cfgPort').value || '4444').trim();
+  const fullUrl = host.includes(':') ? (scheme + '://' + host) : (scheme + '://' + host + ':' + port);
   try {{
     const r = await fetch('/local/save-config', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{
-      server_url: document.getElementById('cfgServer').value,
+      server_url: fullUrl,
       allow_insecure_tls: document.getElementById('cfgInsecure').checked
     }})}});
     const d = await r.json();

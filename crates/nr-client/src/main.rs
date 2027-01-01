@@ -10,6 +10,7 @@
 
 mod desktop;
 mod p2p;
+mod tray;
 mod ui;
 
 use nr_core::http::{read_request, HttpResponse};
@@ -28,7 +29,7 @@ use std::time::Duration;
 
 const DEFAULT_SERVER_URL: &str = match option_env!("NR_DEFAULT_SERVER_URL") {
     Some(v) => v,
-    None => "https://172.18.102.9",
+    None => "https://192.168.0.1:4444",
 };
 
 #[derive(Clone)]
@@ -206,7 +207,7 @@ fn config_path() -> PathBuf {
 fn load_or_init_config(path: &PathBuf) -> Json {
     let mut cfg = fs::read_to_string(path)
         .ok()
-        .and_then(|raw| json::parse(&raw).ok())
+        .and_then(|raw| json::parse(raw.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_else(Json::obj);
     let mut changed = false;
 
@@ -247,10 +248,26 @@ fn normalize_server_url(raw: &str) -> String {
     if t.is_empty() {
         return DEFAULT_SERVER_URL.to_owned();
     }
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_owned()
+    let (scheme, rest) = if let Some(r) = t.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = t.strip_prefix("https://") {
+        ("https", r)
     } else {
-        format!("https://{t}")
+        ("https", t)
+    };
+    let (host_port, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let has_port = if host_port.starts_with('[') {
+        host_port.contains("]:")
+    } else {
+        host_port.contains(':')
+    };
+    if has_port {
+        format!("{scheme}://{host_port}{path}")
+    } else {
+        format!("{scheme}://{host_port}:4444{path}")
     }
 }
 
@@ -938,7 +955,11 @@ fn stop_host_share(state: &Arc<Mutex<ClientState>>) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // Service Control Manager (SCM) & elevated install/uninstall modes
+    // Service Control Manager (SCM), Tray companion, & elevated install/uninstall modes
+    if args.iter().any(|a| a == "--tray") {
+        tray::run_tray_loop();
+        return;
+    }
     if args.iter().any(|a| a == "--run-service") {
         if let Err(e) = nr_core::win_service::run_as_windows_service(client_service_worker) {
             eprintln!("[nr-client] SCM error: {e}");
@@ -1114,6 +1135,7 @@ fn main() {
     }
 
     if !no_open {
+        tray::ensure_tray_running();
         open_app_window(&ui_url);
     }
 
@@ -1321,14 +1343,34 @@ fn perform_self_install() -> Result<(), String> {
 
     #[cfg(windows)]
     {
+        // Create Desktop & Start Menu shortcuts with embedded NR icon
         let ps = format!(
-            "$ws=New-Object -ComObject WScript.Shell; foreach ($lnk in @([Environment]::GetFolderPath('CommonDesktopDirectory')+'\\NR Remote Desktop.lnk', [Environment]::GetFolderPath('CommonPrograms')+'\\NR Remote Desktop.lnk')) {{ $s=$ws.CreateShortcut($lnk); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.Save() }}",
+            "$ws=New-Object -ComObject WScript.Shell; foreach ($lnk in @([Environment]::GetFolderPath('CommonDesktopDirectory')+'\\NR Remote Desktop.lnk', [Environment]::GetFolderPath('CommonPrograms')+'\\NR Remote Desktop.lnk')) {{ $s=$ws.CreateShortcut($lnk); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.IconLocation='{},0'; $s.Save() }}",
             dest_client.display(),
-            install_dir.display()
+            install_dir.display(),
+            dest_client.display()
         );
         let mut c = Command::new("powershell.exe");
         apply_no_window(&mut c);
         let _ = c.args(["-NoProfile", "-Command", &ps]).status();
+
+        // Auto-start system tray companion icon next to the clock on user login
+        let tray_val = format!("\"{}\" --tray", dest_client.display());
+        let mut reg = Command::new("reg.exe");
+        apply_no_window(&mut reg);
+        let _ = reg
+            .args([
+                "add",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NRTray",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &tray_val,
+                "/f",
+            ])
+            .status();
     }
     Ok(())
 }
@@ -1343,6 +1385,17 @@ fn perform_self_uninstall() -> Result<(), String> {
         ] {
             let _ = fs::remove_file(p);
         }
+        let mut reg = Command::new("reg.exe");
+        apply_no_window(&mut reg);
+        let _ = reg
+            .args([
+                "delete",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "NRTray",
+                "/f",
+            ])
+            .status();
     }
     Ok(())
 }

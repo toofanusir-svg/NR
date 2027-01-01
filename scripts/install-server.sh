@@ -16,6 +16,7 @@ DATA_DIR="/var/lib/nr"
 CONFIG_DIR="/etc/nr"
 RELAY_PORT="21117"
 SERVER_PORT="8080"
+HTTPS_PORT="4444"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --local-only) LOCAL_ONLY=1; shift ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --server-port) SERVER_PORT="$2"; shift 2 ;;
+    --https-port) HTTPS_PORT="$2"; shift 2 ;;
     --relay-port) RELAY_PORT="$2"; shift 2 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
@@ -167,13 +169,13 @@ ufw allow "${RELAY_PORT}/tcp" || true
 ufw allow 21116/udp || true
 if [[ "$LOCAL_ONLY" -eq 0 ]]; then
   ufw allow 80/tcp || true
-  ufw allow 443/tcp || true
+  ufw allow "${HTTPS_PORT}/tcp" || true
 fi
 
 if [[ "$LOCAL_ONLY" -eq 0 && -n "$DOMAIN" ]]; then
-  bash "$INSTALL_DIR/bin/setup-ssl.sh" --domain "$DOMAIN" --email "${EMAIL:-admin@$DOMAIN}" --server-port "$SERVER_PORT" --relay-port "$RELAY_PORT" || {
-    echo "[WARN] SSL setup did not complete yet. Once ports 80/443 and DNS are open, run:"
-    echo "       sudo bash $INSTALL_DIR/bin/setup-ssl.sh --domain ${DOMAIN} --email ${EMAIL:-admin@$DOMAIN}"
+  bash "$INSTALL_DIR/bin/setup-ssl.sh" --domain "$DOMAIN" --email "${EMAIL:-admin@$DOMAIN}" --server-port "$SERVER_PORT" --https-port "$HTTPS_PORT" --relay-port "$RELAY_PORT" || {
+    echo "[WARN] SSL setup did not complete yet. Once ports 80/${HTTPS_PORT} and DNS are open, run:"
+    echo "       sudo bash $INSTALL_DIR/bin/setup-ssl.sh --domain ${DOMAIN} --email ${EMAIL:-admin@$DOMAIN} --https-port ${HTTPS_PORT}"
   }
 fi
 
@@ -194,7 +196,7 @@ ROOT_EMAIL_SHOW="$(grep -E '^NR_ROOT_EMAIL=' "$CONFIG_DIR/nr.env" | head -n1 | c
 ROOT_PASS_SHOW="$(grep -E '^NR_ROOT_PASSWORD=' "$CONFIG_DIR/nr.env" | head -n1 | cut -d= -f2- || true)"
 PANEL_URL="http://127.0.0.1:${SERVER_PORT}/panel"
 if [[ "$LOCAL_ONLY" -eq 0 && -n "$DOMAIN" ]]; then
-  PANEL_URL="https://${DOMAIN}/panel"
+  PANEL_URL="https://${DOMAIN}:${HTTPS_PORT}/panel"
 fi
 echo "============================================================"
 echo " Panel URL:           ${PANEL_URL}"
