@@ -905,6 +905,14 @@ fn main() {
         }
         return;
     }
+    if let Some(pos) = args.iter().position(|a| a == "--control-service") {
+        let action = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("restart");
+        if let Err(e) = nr_core::win_service::control_service(action) {
+            eprintln!("[nr-client] service {action} failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     desktop::init_dpi_awareness();
     let cfg_path = config_path();
@@ -1409,6 +1417,23 @@ fn handle_ui_conn(mut stream: TcpStream, state: Arc<Mutex<ClientState>>) {
                 let action = b.get_str("action").unwrap_or("restart");
                 match nr_core::win_service::control_service(action) {
                     Ok(()) => HttpResponse::json(200, &status_json(&state)),
+                    Err(e) if e.starts_with("ACCESS_DENIED:") => {
+                        let exe = std::env::current_exe()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        match nr_core::win_service::run_elevated_and_wait(
+                            &exe,
+                            &format!("--control-service {action}"),
+                        ) {
+                            Ok(true) => HttpResponse::json(200, &status_json(&state)),
+                            Ok(false) => HttpResponse::error(
+                                403,
+                                "UAC_CANCELLED",
+                                "درخواست دسترسی Administrator (UAC) لغو شد یا ناموفق بود.",
+                            ),
+                            Err(err) => HttpResponse::error(500, "SERVICE_ERROR", &err),
+                        }
+                    }
                     Err(e) => HttpResponse::error(500, "SERVICE_ERROR", &e),
                 }
             }

@@ -2651,6 +2651,12 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
         .to_owned();
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
+    if !access_password.is_empty() {
+        let valid = hub.lock().unwrap().verify_peer_password(target_pid, &access_password);
+        if !valid {
+            return HttpResponse::error(403, "PASSWORD_INVALID", "رمز عبور دستگاه مقصد نادرست است.");
+        }
+    }
     let (supporter_token, supportee_token, auto_accepted) = register_live_session(
         &hub,
         &session_id_hex,
@@ -2740,6 +2746,12 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
         .to_owned();
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
+    if !access_password.is_empty() {
+        let valid = hub.lock().unwrap().verify_peer_password(target_pid, &access_password);
+        if !valid {
+            return HttpResponse::error(403, "PASSWORD_INVALID", "رمز عبور دستگاه مقصد نادرست است.");
+        }
+    }
     let (supporter_token, _supportee_token, auto_accepted) = register_live_session(
         &hub,
         &session_id_hex,
@@ -5498,8 +5510,8 @@ mod tests {
         ));
         let pid = claim.get_str("public_id").unwrap().to_owned();
 
-        // Wrong password stays pending
-        let bad = parse_resp(&handle_request_remote_session(
+        // Wrong password is rejected immediately with PASSWORD_INVALID (403)
+        let bad_resp = handle_request_remote_session(
             &store,
             &json_req(
                 "POST",
@@ -5508,9 +5520,24 @@ mod tests {
             ),
             &root_id,
             "root_admin",
+        );
+        assert_eq!(bad_resp.status, 403);
+        let bad = parse_resp(&bad_resp);
+        assert_eq!(bad.get("error").and_then(|e| e.get_str("code")), Some("PASSWORD_INVALID"));
+
+        // Empty password stays pending (manual approval)
+        let manual = parse_resp(&handle_request_remote_session(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/request",
+                &format!(r#"{{"target_public_id":"{pid}"}}"#),
+            ),
+            &root_id,
+            "root_admin",
         ));
-        assert_eq!(bad.get_str("state"), Some("pending"));
-        assert_eq!(bad.get_bool("auto_accepted"), Some(false));
+        assert_eq!(manual.get_str("state"), Some("pending"));
+        assert_eq!(manual.get_bool("auto_accepted"), Some(false));
 
         // Correct password auto-accepts!
         let ok = parse_resp(&handle_request_remote_session(

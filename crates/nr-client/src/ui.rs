@@ -426,11 +426,14 @@ pub fn build_ui_html(mode: &str, server_url: &str) -> String {
           <span class="help-dot" title="شناسه ۱۲ رقمی سیستم مقصد را وارد کنید. از منوی کنار دکمه اتصال می‌توانید پروتکل، کیفیت و رمز مقصد را انتخاب کنید.">؟</span>
         </div>
         <input id="peerId" class="peer-input" placeholder="شناسه ۱۲ رقمی مقصد را وارد کنید" maxlength="15" onkeydown="if(event.key==='Enter')connectPeer()" />
-        <div class="connect-actions">
-          <button class="btn-primary" onclick="connectPeer()">اتصال</button>
-          <button class="btn-chev" title="گزینه‌های اتصال" onclick="document.getElementById('optsDrawer').classList.toggle('hidden')">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
-          </button>
+        <div class="connect-actions" style="justify-content:space-between;flex-wrap:wrap">
+          <input id="peerPassword" class="input" type="password" placeholder="رمز عبور مقصد (اختیاری — برای ورود خودکار)" style="direction:ltr;flex:1;min-width:210px;height:36px" onkeydown="if(event.key==='Enter')connectPeer()" />
+          <div class="row">
+            <button class="btn-primary" onclick="connectPeer()">اتصال</button>
+            <button class="btn-chev" title="گزینه‌های اتصال" onclick="document.getElementById('optsDrawer').classList.toggle('hidden')">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+          </div>
         </div>
         <div id="optsDrawer" class="opts-drawer hidden">
           <div class="field">
@@ -455,10 +458,6 @@ pub fn build_ui_html(mode: &str, server_url: &str) -> String {
               <option>Fit</option><option>25%</option><option>50%</option><option>75%</option>
               <option>100%</option><option>125%</option><option>150%</option><option>200%</option>
             </select>
-          </div>
-          <div class="field">
-            <label>رمز سیستم مقصد (اختیاری)</label>
-            <input id="peerPassword" class="input" type="password" placeholder="برای ورود بدون تأیید دستی" style="direction:ltr" />
           </div>
         </div>
         <div id="connOut" class="muted" style="margin-top:8px"></div>
@@ -588,6 +587,20 @@ pub fn build_ui_html(mode: &str, server_url: &str) -> String {
       <button class="btn-sec" onclick="clearCustomPw()">بازگشت به یک‌بارمصرف</button>
       <button class="btn-sec" onclick="document.getElementById('pwModal').classList.add('hidden')">بستن</button>
       <button class="btn-primary" onclick="saveCustomPw()">ذخیره رمز</button>
+    </div>
+  </div>
+</div>
+
+<!-- Connect Password Prompt Modal -->
+<div id="connectPwModal" class="modal-bg hidden">
+  <div class="modal-box">
+    <h3>رمز عبور دستگاه مقصد</h3>
+    <p id="connectPwMsg" class="muted" style="margin-top:0">برای اتصال مستقیم بدون تأیید دستی، رمز یک‌بارمصرف یا ثابت سیستم مقصد را وارد کنید:</p>
+    <input id="modalPeerPw" class="input" type="password" placeholder="رمز عبور مقصد" style="direction:ltr;margin-bottom:12px" onkeydown="if(event.key==='Enter')submitConnectPw()" />
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn-sec" onclick="closeConnectPw(true)">درخواست تأیید دستی</button>
+      <button class="btn-sec" onclick="document.getElementById('connectPwModal').classList.add('hidden')">لغو</button>
+      <button class="btn-primary" onclick="submitConnectPw()">اتصال با رمز</button>
     </div>
   </div>
 </div>
@@ -854,10 +867,11 @@ async function installAsService() {{
   finally {{ btn.textContent = 'نصب'; btn.disabled = false; }}
 }}
 async function serviceAction(action) {{
+  toast('در حال اجرای دستور سرویس (در صورت نیاز UAC را تأیید کنید)...');
   const r = await fetch('/local/service/control', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{action}})}});
   const d = await r.json();
   if (!r.ok) toast((d.error && d.error.message) || 'خطا');
-  else {{ renderStatus(d, false); toast('عملیات انجام شد'); }}
+  else {{ renderStatus(d, false); toast('عملیات سرویس انجام شد'); }}
 }}
 async function uninstallService() {{
   if (!confirm('آیا از حذف سرویس NRRemoteService مطمئن هستید؟')) return;
@@ -902,10 +916,28 @@ function applyZoom() {{
   if (z === 'Fit') {{ img.style.maxWidth = '100%'; img.style.maxHeight = '100%'; img.style.width = 'auto'; }}
   else {{ img.style.maxWidth = 'none'; img.style.maxHeight = 'none'; img.style.width = z; }}
 }}
-async function connectPeer() {{
+function submitConnectPw() {{
+  const pw = (document.getElementById('modalPeerPw').value || '').trim();
+  document.getElementById('peerPassword').value = pw;
+  document.getElementById('connectPwModal').classList.add('hidden');
+  connectPeer(true);
+}}
+function closeConnectPw(manual) {{
+  document.getElementById('connectPwModal').classList.add('hidden');
+  if (manual) {{
+    document.getElementById('peerPassword').value = '';
+    connectPeer(true);
+  }}
+}}
+async function connectPeer(skipPwModal) {{
   const headers = {{'Content-Type':'application/json'}};
   if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
   const pid = document.getElementById('peerId').value.replace(/\D/g, '');
+  if (pid.length !== 12) {{
+    const connOut = document.getElementById('connOut');
+    connOut.className = 'err'; connOut.textContent = 'شناسه مقصد باید دقیقاً ۱۲ رقم باشد.';
+    return;
+  }}
   const proto = document.getElementById('protocol').value;
   const apw = (document.getElementById('peerPassword').value || '').trim();
   const connOut = document.getElementById('connOut');
@@ -915,7 +947,18 @@ async function connectPeer() {{
       target_public_id: pid, quality: quality.value, protocol: proto, access_password: apw
     }})}});
     const d = await r.json();
-    if (!r.ok) {{ connOut.className = 'err'; connOut.textContent = (d.error && d.error.message) || 'خطا'; return; }}
+    if (!r.ok) {{
+      const code = (d.error && d.error.code) || '';
+      const msg = (d.error && d.error.message) || 'خطا';
+      connOut.className = 'err'; connOut.textContent = msg;
+      if (code === 'PASSWORD_INVALID' || (r.status === 403 && !skipPwModal)) {{
+        document.getElementById('connectPwMsg').textContent = 'رمز عبور نادرست است! رمز یک‌بارمصرف یا ثابت مقصد را دوباره وارد کنید یا تأیید دستی بزنید:';
+        document.getElementById('modalPeerPw').value = '';
+        document.getElementById('connectPwModal').classList.remove('hidden');
+        document.getElementById('modalPeerPw').focus();
+      }}
+      return;
+    }}
     connOut.className = 'ok';
     connOut.textContent = (d.auto_accepted ? 'ورود خودکار با رمز تأیید شد' : 'درخواست ارسال شد') + ' | Session: ' + d.session_id.slice(0,10);
     openViewer(d.session_id, d.supporter_token, d.target_public_id, d.protocol || proto, !!d.auto_accepted);
@@ -927,7 +970,15 @@ async function connectPeer() {{
 function connectUserDirect(pid) {{
   if (!pid) return;
   document.getElementById('peerId').value = pid;
-  connectPeer();
+  const apw = (document.getElementById('peerPassword').value || '').trim();
+  if (!apw) {{
+    document.getElementById('connectPwMsg').textContent = 'برای اتصال به ' + fmtId(pid) + ' رمز مقصد را وارد کنید (یا «درخواست تأیید دستی» را بزنید):';
+    document.getElementById('modalPeerPw').value = '';
+    document.getElementById('connectPwModal').classList.remove('hidden');
+    document.getElementById('modalPeerPw').focus();
+    return;
+  }}
+  connectPeer(true);
 }}
 function renderP2pBadge(d) {{
   const b = document.getElementById('viewerP2pBadge');

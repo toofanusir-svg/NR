@@ -1,8 +1,9 @@
 //! Windows Service Control Manager (SCM) integration & portable self-install helpers.
 //!
-//! Pure Rust (zero external crates). Lets both `nr-service.exe` and standalone portable
-//! `nr-client.exe` register, start, stop, query, uninstall, and run natively as the
-//! `NRRemoteService` Windows service without SCM Error 1053.
+//! Pure Rust (zero external crates). Uses native Win32 Unicode `advapi32.dll` APIs
+//! (`OpenSCManagerW`, `CreateServiceW`, `StartServiceW`, `ControlService`, `DeleteService`)
+//! so paths with spaces like `C:\Program Files\NR\nr-client.exe` never break due to
+//! `sc.exe` command-line quoting, and returns clear Win32 error details.
 
 pub const SERVICE_NAME: &str = "NRRemoteService";
 pub const SERVICE_DISPLAY_NAME: &str = "NR Remote Desktop Service";
@@ -16,46 +17,180 @@ pub struct ServiceInfo {
 }
 
 #[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
 fn apply_no_window(cmd: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000);
 }
 
-#[cfg(not(windows))]
-fn apply_no_window(_cmd: &mut std::process::Command) {}
+#[cfg(windows)]
+mod win_scm {
+    use std::ffi::c_void;
+
+    pub const SC_MANAGER_ALL_ACCESS: u32 = 0x000F_003F;
+    pub const SC_MANAGER_CONNECT: u32 = 0x0001;
+    pub const SERVICE_ALL_ACCESS: u32 = 0x000F_01FF;
+    pub const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    pub const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+    pub const SERVICE_START: u32 = 0x0010;
+    pub const SERVICE_STOP: u32 = 0x0020;
+    pub const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
+    pub const SERVICE_AUTO_START: u32 = 0x0000_0002;
+    pub const SERVICE_ERROR_NORMAL: u32 = 0x0000_0001;
+    pub const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
+
+    pub const SERVICE_STOPPED: u32 = 1;
+    pub const SERVICE_START_PENDING: u32 = 2;
+    pub const SERVICE_STOP_PENDING: u32 = 3;
+    pub const SERVICE_RUNNING: u32 = 4;
+    pub const SERVICE_PAUSED: u32 = 7;
+
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
+    pub const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+    pub const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+    pub const ERROR_SERVICE_EXISTS: u32 = 1073;
+
+    #[repr(C)]
+    pub struct ServiceStatus {
+        pub dw_service_type: u32,
+        pub dw_current_state: u32,
+        pub dw_controls_accepted: u32,
+        pub dw_win32_exit_code: u32,
+        pub dw_service_specific_exit_code: u32,
+        pub dw_check_point: u32,
+        pub dw_wait_hint: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn OpenSCManagerW(
+            lp_machine_name: *const u16,
+            lp_database_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        pub fn OpenServiceW(
+            h_sc_manager: *mut c_void,
+            lp_service_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        pub fn CreateServiceW(
+            h_sc_manager: *mut c_void,
+            lp_service_name: *const u16,
+            lp_display_name: *const u16,
+            dw_desired_access: u32,
+            dw_service_type: u32,
+            dw_start_type: u32,
+            dw_error_control: u32,
+            lp_binary_path_name: *const u16,
+            lp_load_order_group: *const u16,
+            lpdw_tag_id: *mut u32,
+            lp_dependencies: *const u16,
+            lp_service_start_name: *const u16,
+            lp_password: *const u16,
+        ) -> *mut c_void;
+        pub fn ChangeServiceConfigW(
+            h_service: *mut c_void,
+            dw_service_type: u32,
+            dw_start_type: u32,
+            dw_error_control: u32,
+            lp_binary_path_name: *const u16,
+            lp_load_order_group: *const u16,
+            lpdw_tag_id: *mut u32,
+            lp_dependencies: *const u16,
+            lp_service_start_name: *const u16,
+            lp_password: *const u16,
+            lp_display_name: *const u16,
+        ) -> i32;
+        pub fn StartServiceW(
+            h_service: *mut c_void,
+            dw_num_service_args: u32,
+            lp_service_arg_vectors: *const *const u16,
+        ) -> i32;
+        pub fn ControlService(
+            h_service: *mut c_void,
+            dw_control: u32,
+            lp_service_status: *mut ServiceStatus,
+        ) -> i32;
+        pub fn QueryServiceStatus(
+            h_service: *mut c_void,
+            lp_service_status: *mut ServiceStatus,
+        ) -> i32;
+        pub fn DeleteService(h_service: *mut c_void) -> i32;
+        pub fn CloseServiceHandle(h_sc_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetLastError() -> u32;
+    }
+}
 
 /// Query current status of `NRRemoteService`.
 pub fn query_service() -> ServiceInfo {
     #[cfg(windows)]
-    {
-        let mut cmd = std::process::Command::new("sc.exe");
-        apply_no_window(&mut cmd);
-        let Ok(out) = cmd.args(["query", SERVICE_NAME]).output() else {
+    unsafe {
+        let scm = win_scm::OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            win_scm::SC_MANAGER_CONNECT,
+        );
+        if scm.is_null() {
             return ServiceInfo {
                 installed: false,
                 running: false,
                 state: "unknown".to_owned(),
                 bin_path: String::new(),
             };
-        };
-        if !out.status.success() {
+        }
+        let name = to_wide(SERVICE_NAME);
+        let svc = win_scm::OpenServiceW(
+            scm,
+            name.as_ptr(),
+            win_scm::SERVICE_QUERY_STATUS | win_scm::SERVICE_QUERY_CONFIG,
+        );
+        if svc.is_null() {
+            let err = win_scm::GetLastError();
+            win_scm::CloseServiceHandle(scm);
             return ServiceInfo {
-                installed: false,
+                installed: err != win_scm::ERROR_SERVICE_DOES_NOT_EXIST && err != 0,
                 running: false,
-                state: "not_installed".to_owned(),
+                state: if err == win_scm::ERROR_SERVICE_DOES_NOT_EXIST {
+                    "not_installed"
+                } else {
+                    "unknown"
+                }
+                .to_owned(),
                 bin_path: String::new(),
             };
         }
-        let text = String::from_utf8_lossy(&out.stdout).to_ascii_uppercase();
-        let (running, state) = if text.contains("RUNNING") {
-            (true, "running")
-        } else if text.contains("STOPPED") {
-            (false, "stopped")
-        } else if text.contains("PAUSED") {
-            (false, "paused")
+
+        let mut st = win_scm::ServiceStatus {
+            dw_service_type: 0,
+            dw_current_state: 0,
+            dw_controls_accepted: 0,
+            dw_win32_exit_code: 0,
+            dw_service_specific_exit_code: 0,
+            dw_check_point: 0,
+            dw_wait_hint: 0,
+        };
+        let (running, state) = if win_scm::QueryServiceStatus(svc, &mut st) != 0 {
+            match st.dw_current_state {
+                win_scm::SERVICE_RUNNING => (true, "running"),
+                win_scm::SERVICE_START_PENDING => (false, "starting"),
+                win_scm::SERVICE_STOP_PENDING => (false, "stopping"),
+                win_scm::SERVICE_STOPPED => (false, "stopped"),
+                win_scm::SERVICE_PAUSED => (false, "paused"),
+                _ => (false, "unknown"),
+            }
         } else {
             (false, "unknown")
         };
+        win_scm::CloseServiceHandle(svc);
+        win_scm::CloseServiceHandle(scm);
 
         let mut cfg_cmd = std::process::Command::new("sc.exe");
         apply_no_window(&mut cfg_cmd);
@@ -90,53 +225,148 @@ pub fn query_service() -> ServiceInfo {
     }
 }
 
-/// Register and start `NRRemoteService` pointing at `bin_path_with_args`.
+/// Register (or update) and start `NRRemoteService` using native `CreateServiceW`.
 /// Must be called from an elevated (Administrator) process on Windows.
 pub fn register_and_start_service(bin_path: &str) -> Result<(), String> {
     #[cfg(windows)]
-    {
-        let mut stop = std::process::Command::new("sc.exe");
-        apply_no_window(&mut stop);
-        let _ = stop.args(["stop", SERVICE_NAME]).output();
-        std::thread::sleep(std::time::Duration::from_millis(400));
-
-        let mut del = std::process::Command::new("sc.exe");
-        apply_no_window(&mut del);
-        let _ = del.args(["delete", SERVICE_NAME]).output();
-        std::thread::sleep(std::time::Duration::from_millis(400));
-
-        let bin_arg = format!("binPath= {bin_path}");
-        let disp_arg = format!("DisplayName= {SERVICE_DISPLAY_NAME}");
-        let mut create = std::process::Command::new("sc.exe");
-        apply_no_window(&mut create);
-        let out = create
-            .args(["create", SERVICE_NAME, &bin_arg, "start=", "auto", &disp_arg])
-            .output()
-            .map_err(|e| format!("sc create failed: {e}"))?;
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            return Err(format!("ثبت سرویس ناموفق بود (نیاز به دسترسی Administrator): {msg} {err}"));
+    unsafe {
+        let scm = win_scm::OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            win_scm::SC_MANAGER_ALL_ACCESS,
+        );
+        if scm.is_null() {
+            let err = win_scm::GetLastError();
+            return Err(format!("OpenSCManagerW failed (error {err}). نیاز به دسترسی Administrator است."));
         }
 
-        let mut desc = std::process::Command::new("sc.exe");
-        apply_no_window(&mut desc);
-        let _ = desc
-            .args([
-                "description",
-                SERVICE_NAME,
-                "NR Remote Desktop background service for unattended access and UAC support.",
-            ])
-            .output();
+        let name = to_wide(SERVICE_NAME);
+        let disp = to_wide(SERVICE_DISPLAY_NAME);
+        let bin = to_wide(bin_path);
 
-        // Configure automatic restart on failure
+        // Stop if currently running so binary update/re-register succeeds cleanly
+        let existing = win_scm::OpenServiceW(scm, name.as_ptr(), win_scm::SERVICE_ALL_ACCESS);
+        let svc = if !existing.is_null() {
+            let mut st = win_scm::ServiceStatus {
+                dw_service_type: 0,
+                dw_current_state: 0,
+                dw_controls_accepted: 0,
+                dw_win32_exit_code: 0,
+                dw_service_specific_exit_code: 0,
+                dw_check_point: 0,
+                dw_wait_hint: 0,
+            };
+            let _ = win_scm::ControlService(existing, win_scm::SERVICE_CONTROL_STOP, &mut st);
+            for _ in 0..10 {
+                if win_scm::QueryServiceStatus(existing, &mut st) != 0
+                    && st.dw_current_state == win_scm::SERVICE_STOPPED
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if win_scm::ChangeServiceConfigW(
+                existing,
+                win_scm::SERVICE_WIN32_OWN_PROCESS,
+                win_scm::SERVICE_AUTO_START,
+                win_scm::SERVICE_ERROR_NORMAL,
+                bin.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                disp.as_ptr(),
+            ) == 0
+            {
+                let err = win_scm::GetLastError();
+                win_scm::CloseServiceHandle(existing);
+                win_scm::CloseServiceHandle(scm);
+                return Err(format!("ChangeServiceConfigW failed (error {err})"));
+            }
+            existing
+        } else {
+            let created = win_scm::CreateServiceW(
+                scm,
+                name.as_ptr(),
+                disp.as_ptr(),
+                win_scm::SERVICE_ALL_ACCESS,
+                win_scm::SERVICE_WIN32_OWN_PROCESS,
+                win_scm::SERVICE_AUTO_START,
+                win_scm::SERVICE_ERROR_NORMAL,
+                bin.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if created.is_null() {
+                let err = win_scm::GetLastError();
+                win_scm::CloseServiceHandle(scm);
+                if err == win_scm::ERROR_SERVICE_EXISTS {
+                    return control_service("start");
+                }
+                return Err(format!("CreateServiceW failed (error {err})"));
+            }
+            created
+        };
+
+        let start_ok = win_scm::StartServiceW(svc, 0, std::ptr::null());
+        let start_err = if start_ok == 0 { win_scm::GetLastError() } else { 0 };
+
+        // Wait up to 4 seconds for SERVICE_RUNNING
+        let mut running = false;
+        let mut last_state = 0u32;
+        if start_ok != 0 || start_err == win_scm::ERROR_SERVICE_ALREADY_RUNNING {
+            for _ in 0..20 {
+                let mut st = win_scm::ServiceStatus {
+                    dw_service_type: 0,
+                    dw_current_state: 0,
+                    dw_controls_accepted: 0,
+                    dw_win32_exit_code: 0,
+                    dw_service_specific_exit_code: 0,
+                    dw_check_point: 0,
+                    dw_wait_hint: 0,
+                };
+                if win_scm::QueryServiceStatus(svc, &mut st) != 0 {
+                    last_state = st.dw_current_state;
+                    if st.dw_current_state == win_scm::SERVICE_RUNNING {
+                        running = true;
+                        break;
+                    }
+                    if st.dw_current_state == win_scm::SERVICE_STOPPED && st.dw_win32_exit_code != 0 {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+
+        win_scm::CloseServiceHandle(svc);
+        win_scm::CloseServiceHandle(scm);
+
+        // Configure auto-restart on failure (best effort)
         let mut fail = std::process::Command::new("sc.exe");
         apply_no_window(&mut fail);
         let _ = fail
-            .args(["failure", SERVICE_NAME, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000"])
+            .args([
+                "failure",
+                SERVICE_NAME,
+                "reset=",
+                "86400",
+                "actions=",
+                "restart/5000/restart/10000/restart/30000",
+            ])
             .output();
 
-        control_service("start")
+        if running {
+            Ok(())
+        } else if start_err != 0 && start_err != win_scm::ERROR_SERVICE_ALREADY_RUNNING {
+            Err(format!("StartServiceW failed (error {start_err}). مسیر: {bin_path}"))
+        } else {
+            Err(format!("سرویس ثبت شد ولی فعال نشد (state={last_state}). مسیر: {bin_path}"))
+        }
     }
     #[cfg(not(windows))]
     {
@@ -146,35 +376,90 @@ pub fn register_and_start_service(bin_path: &str) -> Result<(), String> {
 }
 
 /// Start, stop, or restart `NRRemoteService`.
+/// Returns `Err("ACCESS_DENIED: ...")` when caller lacks Administrator privileges.
 pub fn control_service(action: &str) -> Result<(), String> {
     #[cfg(windows)]
-    {
-        match action {
-            "start" => {
-                let mut c = std::process::Command::new("sc.exe");
-                apply_no_window(&mut c);
-                let out = c.args(["start", SERVICE_NAME]).output().map_err(|e| e.to_string())?;
-                if !out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if !s.contains("1056") {
-                        return Err(format!("شروع سرویس ناموفق بود: {}", s.trim()));
-                    }
-                }
-                Ok(())
+    unsafe {
+        let scm = win_scm::OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            win_scm::SC_MANAGER_CONNECT,
+        );
+        if scm.is_null() {
+            let err = win_scm::GetLastError();
+            return Err(format!("ACCESS_DENIED: OpenSCManagerW ({err})"));
+        }
+        let name = to_wide(SERVICE_NAME);
+        let access = match action {
+            "start" => win_scm::SERVICE_START | win_scm::SERVICE_QUERY_STATUS,
+            "stop" => win_scm::SERVICE_STOP | win_scm::SERVICE_QUERY_STATUS,
+            "restart" => win_scm::SERVICE_START | win_scm::SERVICE_STOP | win_scm::SERVICE_QUERY_STATUS,
+            _ => {
+                win_scm::CloseServiceHandle(scm);
+                return Err("عملیات نامعتبر است.".to_owned());
             }
+        };
+        let svc = win_scm::OpenServiceW(scm, name.as_ptr(), access);
+        if svc.is_null() {
+            let err = win_scm::GetLastError();
+            win_scm::CloseServiceHandle(scm);
+            if err == win_scm::ERROR_ACCESS_DENIED {
+                return Err("ACCESS_DENIED: نیاز به تأیید دسترسی Administrator (UAC)".to_owned());
+            }
+            if err == win_scm::ERROR_SERVICE_DOES_NOT_EXIST {
+                return Err("سرویس NRRemoteService نصب نیست.".to_owned());
+            }
+            return Err(format!("OpenServiceW failed (error {err})"));
+        }
+
+        let mut st = win_scm::ServiceStatus {
+            dw_service_type: 0,
+            dw_current_state: 0,
+            dw_controls_accepted: 0,
+            dw_win32_exit_code: 0,
+            dw_service_specific_exit_code: 0,
+            dw_check_point: 0,
+            dw_wait_hint: 0,
+        };
+
+        let result = match action {
             "stop" => {
-                let mut c = std::process::Command::new("sc.exe");
-                apply_no_window(&mut c);
-                let _ = c.args(["stop", SERVICE_NAME]).output();
+                let _ = win_scm::ControlService(svc, win_scm::SERVICE_CONTROL_STOP, &mut st);
                 Ok(())
             }
             "restart" => {
-                let _ = control_service("stop");
-                std::thread::sleep(std::time::Duration::from_millis(800));
-                control_service("start")
+                let _ = win_scm::ControlService(svc, win_scm::SERVICE_CONTROL_STOP, &mut st);
+                for _ in 0..10 {
+                    if win_scm::QueryServiceStatus(svc, &mut st) != 0
+                        && st.dw_current_state == win_scm::SERVICE_STOPPED
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                let ok = win_scm::StartServiceW(svc, 0, std::ptr::null());
+                let err = if ok == 0 { win_scm::GetLastError() } else { 0 };
+                if ok != 0 || err == win_scm::ERROR_SERVICE_ALREADY_RUNNING {
+                    Ok(())
+                } else {
+                    Err(format!("StartServiceW failed (error {err})"))
+                }
+            }
+            "start" => {
+                let ok = win_scm::StartServiceW(svc, 0, std::ptr::null());
+                let err = if ok == 0 { win_scm::GetLastError() } else { 0 };
+                if ok != 0 || err == win_scm::ERROR_SERVICE_ALREADY_RUNNING {
+                    Ok(())
+                } else {
+                    Err(format!("StartServiceW failed (error {err})"))
+                }
             }
             _ => Err("عملیات نامعتبر است.".to_owned()),
-        }
+        };
+
+        win_scm::CloseServiceHandle(svc);
+        win_scm::CloseServiceHandle(scm);
+        result
     }
     #[cfg(not(windows))]
     {
@@ -186,19 +471,46 @@ pub fn control_service(action: &str) -> Result<(), String> {
 /// Stop and remove `NRRemoteService`.
 pub fn remove_service() -> Result<(), String> {
     #[cfg(windows)]
-    {
-        let _ = control_service("stop");
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let mut c = std::process::Command::new("sc.exe");
-        apply_no_window(&mut c);
-        let out = c.args(["delete", SERVICE_NAME]).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !s.contains("1060") {
-                return Err(format!("حذف سرویس ناموفق بود: {s}"));
-            }
+    unsafe {
+        let scm = win_scm::OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            win_scm::SC_MANAGER_ALL_ACCESS,
+        );
+        if scm.is_null() {
+            let err = win_scm::GetLastError();
+            return Err(format!("ACCESS_DENIED: OpenSCManagerW ({err})"));
         }
-        Ok(())
+        let name = to_wide(SERVICE_NAME);
+        let svc = win_scm::OpenServiceW(scm, name.as_ptr(), win_scm::SERVICE_ALL_ACCESS);
+        if svc.is_null() {
+            let err = win_scm::GetLastError();
+            win_scm::CloseServiceHandle(scm);
+            if err == win_scm::ERROR_SERVICE_DOES_NOT_EXIST {
+                return Ok(());
+            }
+            return Err(format!("OpenServiceW failed (error {err})"));
+        }
+        let mut st = win_scm::ServiceStatus {
+            dw_service_type: 0,
+            dw_current_state: 0,
+            dw_controls_accepted: 0,
+            dw_win32_exit_code: 0,
+            dw_service_specific_exit_code: 0,
+            dw_check_point: 0,
+            dw_wait_hint: 0,
+        };
+        let _ = win_scm::ControlService(svc, win_scm::SERVICE_CONTROL_STOP, &mut st);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let ok = win_scm::DeleteService(svc);
+        let err = if ok == 0 { win_scm::GetLastError() } else { 0 };
+        win_scm::CloseServiceHandle(svc);
+        win_scm::CloseServiceHandle(scm);
+        if ok != 0 || err == win_scm::ERROR_SERVICE_DOES_NOT_EXIST {
+            Ok(())
+        } else {
+            Err(format!("DeleteService failed (error {err})"))
+        }
     }
     #[cfg(not(windows))]
     {
@@ -254,17 +566,6 @@ pub fn run_as_windows_service(worker: fn(&std::sync::atomic::AtomicBool)) -> Res
     const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005;
 
     #[repr(C)]
-    struct ServiceStatus {
-        dw_service_type: u32,
-        dw_current_state: u32,
-        dw_controls_accepted: u32,
-        dw_win32_exit_code: u32,
-        dw_service_specific_exit_code: u32,
-        dw_check_point: u32,
-        dw_wait_hint: u32,
-    }
-
-    #[repr(C)]
     struct ServiceTableEntryW {
         lp_service_name: *const u16,
         lp_service_proc: Option<extern "system" fn(u32, *mut *mut u16)>,
@@ -277,7 +578,10 @@ pub fn run_as_windows_service(worker: fn(&std::sync::atomic::AtomicBool)) -> Res
             lp_service_name: *const u16,
             lp_handler_proc: extern "system" fn(u32),
         ) -> *mut c_void;
-        fn SetServiceStatus(h_service_status: *mut c_void, lp_service_status: *const ServiceStatus) -> i32;
+        fn SetServiceStatus(
+            h_service_status: *mut c_void,
+            lp_service_status: *const win_scm::ServiceStatus,
+        ) -> i32;
     }
 
     static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
@@ -289,7 +593,7 @@ pub fn run_as_windows_service(worker: fn(&std::sync::atomic::AtomicBool)) -> Res
         if h.is_null() {
             return;
         }
-        let ss = ServiceStatus {
+        let ss = win_scm::ServiceStatus {
             dw_service_type: SERVICE_WIN32_OWN_PROCESS,
             dw_current_state: state,
             dw_controls_accepted: accepted,
@@ -309,7 +613,7 @@ pub fn run_as_windows_service(worker: fn(&std::sync::atomic::AtomicBool)) -> Res
     }
 
     extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
-        let name: Vec<u16> = SERVICE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        let name = to_wide(SERVICE_NAME);
         let h = unsafe { RegisterServiceCtrlHandlerW(name.as_ptr(), ctrl_handler) };
         STATUS_HANDLE.store(h as usize, Ordering::SeqCst);
         unsafe { set_state(SERVICE_START_PENDING, 0, 5000) };
@@ -326,7 +630,7 @@ pub fn run_as_windows_service(worker: fn(&std::sync::atomic::AtomicBool)) -> Res
 
     STOP_FLAG.store(false, Ordering::SeqCst);
     WORKER_FN.store(worker as usize, Ordering::SeqCst);
-    let name: Vec<u16> = SERVICE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let name = to_wide(SERVICE_NAME);
     let table = [
         ServiceTableEntryW {
             lp_service_name: name.as_ptr(),
