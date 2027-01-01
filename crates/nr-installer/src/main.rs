@@ -170,6 +170,12 @@ fn main() {
     }
 
     println!("Installation complete: {} (mode={mode})", target_dir.display());
+    if !silent {
+        let client_exe = target_dir.join(if cfg!(windows) { "nr-client.exe" } else { "nr-client" });
+        if client_exe.exists() {
+            let _ = Command::new(&client_exe).args(["--mode", &mode]).spawn();
+        }
+    }
 }
 
 fn default_install_dir(mode: &str) -> PathBuf {

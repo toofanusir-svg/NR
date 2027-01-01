@@ -2230,11 +2230,15 @@ fn handle_user_heartbeat(store: &SharedStore, req: &HttpRequest, actor_id: &str)
             break;
         }
     }
+    let pw_hash = body.get_str("access_password_hash").unwrap_or("").to_owned();
     upsert_user_device(&mut s, &uid, &dev_uid, &hostname, &dev_ip, now);
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
     let pending = {
         let mut h = hub.lock().unwrap();
+        if !pw_hash.is_empty() {
+            h.set_peer_password_hash(&public_id, &pw_hash);
+        }
         h.prune_stale(now);
         h.pending_for_public_id(&public_id)
     };
@@ -2266,6 +2270,7 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
         .unwrap_or(env!("CARGO_PKG_VERSION"))
         .trim();
     let dev_ip = effective_device_ip(req, body.get_str("lan_ip"));
+    let pw_hash = body.get_str("access_password_hash").unwrap_or("").to_owned();
     let now = now_unix_secs();
 
     let mut s = store.lock().unwrap();
@@ -2326,6 +2331,9 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
             s.push("devices", dev);
         }
         let _ = s.save();
+        if !pw_hash.is_empty() {
+            s.hub.lock().unwrap().set_peer_password_hash(&public_id, &pw_hash);
+        }
 
         let mut out = Json::obj();
         out.set("public_id", Json::from(public_id));
@@ -2374,8 +2382,11 @@ fn handle_claim_device_id(store: &SharedStore, req: &HttpRequest) -> HttpRespons
     dev.set("last_ip", Json::from(dev_ip.clone()));
     s.push("devices", dev);
 
-    s.audit(None, "guest", "identity.guest_id_assigned", &public_id, &dev_ip, Json::obj());
+        s.audit(None, "guest", "identity.guest_id_assigned", &public_id, &dev_ip, Json::obj());
     let _ = s.save();
+    if !pw_hash.is_empty() {
+        s.hub.lock().unwrap().set_peer_password_hash(&public_id, &pw_hash);
+    }
 
     let mut out = Json::obj();
     out.set("public_id", Json::from(public_id));
@@ -2433,10 +2444,14 @@ fn handle_guest_heartbeat(store: &SharedStore, req: &HttpRequest) -> HttpRespons
             break;
         }
     }
+    let pw_hash = body.get_str("access_password_hash").unwrap_or("").to_owned();
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
     let pending = {
         let mut h = hub.lock().unwrap();
+        if !pw_hash.is_empty() {
+            h.set_peer_password_hash(&public_id, &pw_hash);
+        }
         h.prune_stale(now);
         h.pending_for_public_id(&public_id)
     };
@@ -2612,6 +2627,7 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
     let supporter_id = guest_user.get_str("public_id").unwrap_or(device_uid).to_owned();
     let quality = body.get_str("quality").unwrap_or("balanced").to_owned();
     let protocol = normalize_protocol(body.get_str("protocol").unwrap_or("video_stream"));
+    let access_password = body.get_str("access_password").unwrap_or("").trim().to_owned();
     let mut rec = Json::obj();
     rec.set("id", Json::from(session_id_hex.clone()));
     rec.set("supporter_account_id", Json::from(format!("guest:{supporter_id}")));
@@ -2635,7 +2651,7 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
         .to_owned();
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
-    let (supporter_token, supportee_token) = register_live_session(
+    let (supporter_token, supportee_token, auto_accepted) = register_live_session(
         &hub,
         &session_id_hex,
         target_pid,
@@ -2643,6 +2659,7 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
         &format!("مهمان ({supporter_id})"),
         &quality,
         &protocol,
+        &access_password,
         now,
     );
 
@@ -2659,7 +2676,8 @@ fn handle_guest_session_request(store: &SharedStore, req: &HttpRequest) -> HttpR
     out.set("session_id", Json::from(session_id_hex));
     out.set("supporter_token", Json::from(supporter_token));
     out.set("supportee_token_issued", Json::from(!supportee_token.is_empty()));
-    out.set("state", Json::from("pending"));
+    out.set("auto_accepted", Json::from(auto_accepted));
+    out.set("state", Json::from(if auto_accepted { "active" } else { "pending" }));
     out.set("protocol", Json::from(protocol));
     out.set("target_public_id", Json::from(target_pid));
     HttpResponse::json(201, &out)
@@ -2676,6 +2694,7 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
     }
     let quality = body.get_str("quality").unwrap_or("balanced").to_owned();
     let protocol = normalize_protocol(body.get_str("protocol").unwrap_or("video_stream"));
+    let access_password = body.get_str("access_password").unwrap_or("").trim().to_owned();
     let mut s = store.lock().unwrap();
     let target_user = match s.array("users").iter().find(|u| u.get_str("public_id") == Some(target_pid)) {
         Some(u) => u.clone(),
@@ -2721,7 +2740,7 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
         .to_owned();
     let hub = std::sync::Arc::clone(&s.hub);
     drop(s);
-    let (supporter_token, _supportee_token) = register_live_session(
+    let (supporter_token, _supportee_token, auto_accepted) = register_live_session(
         &hub,
         &session_id_hex,
         target_pid,
@@ -2729,6 +2748,7 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
         &from_label,
         &quality,
         &protocol,
+        &access_password,
         now,
     );
 
@@ -2744,7 +2764,8 @@ fn handle_request_remote_session(store: &SharedStore, req: &HttpRequest, actor_i
     out.set("ticket", ticket);
     out.set("session_id", Json::from(session_id_hex));
     out.set("supporter_token", Json::from(supporter_token));
-    out.set("state", Json::from("pending"));
+    out.set("auto_accepted", Json::from(auto_accepted));
+    out.set("state", Json::from(if auto_accepted { "active" } else { "pending" }));
     out.set("protocol", Json::from(protocol));
     out.set("target_public_id", Json::from(target_pid));
     HttpResponse::json(201, &out)
@@ -2766,13 +2787,15 @@ fn register_live_session(
     from_label: &str,
     quality: &str,
     protocol: &str,
+    access_password: &str,
     now: u64,
-) -> (String, String) {
+) -> (String, String, bool) {
     let sup_tok = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![2u8; 16]));
     let see_tok = hex_encode(&random_bytes(16).unwrap_or_else(|_| vec![3u8; 16]));
     let p2p_key_hex = hex_encode(&random_bytes(32).unwrap_or_else(|_| vec![4u8; 32]));
     let mut h = hub.lock().unwrap();
     h.prune_stale(now);
+    let auto_accepted = h.verify_peer_password(target_public_id, access_password);
     h.sessions.insert(
         session_id.to_owned(),
         crate::store::LiveSession {
@@ -2791,7 +2814,7 @@ fn register_live_session(
             supportee_mode: "p2p_probing".to_owned(),
             supporter_rtt_ms: 0,
             supportee_rtt_ms: 0,
-            state: "pending".to_owned(),
+            state: if auto_accepted { "active" } else { "pending" }.to_owned(),
             created_at: now,
             updated_at: now,
             frame_seq: 0,
@@ -2804,7 +2827,7 @@ fn register_live_session(
             tunnel_to_viewer: std::collections::VecDeque::new(),
         },
     );
-    (sup_tok, see_tok)
+    (sup_tok, see_tok, auto_accepted)
 }
 
 fn handle_session_respond(store: &SharedStore, req: &HttpRequest) -> HttpResponse {
@@ -5457,6 +5480,51 @@ mod tests {
         assert_eq!(pkts.len(), 2);
         assert_eq!(pkts[0].get_str("op"), Some("open"));
         assert_eq!(pkts[1].get_str("d"), Some("xyz"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_time_password_auto_accept() {
+        let (store, root_id, dir) = test_store();
+        let pw_hash = sha256_hex(b"k7m9p2");
+        let claim = parse_resp(&handle_claim_device_id(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/devices/claim-id",
+                &format!(r#"{{"device_uid":"dev-otp-test-1","hostname":"PC-OTP","access_password_hash":"{pw_hash}"}}"#),
+            ),
+        ));
+        let pid = claim.get_str("public_id").unwrap().to_owned();
+
+        // Wrong password stays pending
+        let bad = parse_resp(&handle_request_remote_session(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/request",
+                &format!(r#"{{"target_public_id":"{pid}","access_password":"wrong"}}"#),
+            ),
+            &root_id,
+            "root_admin",
+        ));
+        assert_eq!(bad.get_str("state"), Some("pending"));
+        assert_eq!(bad.get_bool("auto_accepted"), Some(false));
+
+        // Correct password auto-accepts!
+        let ok = parse_resp(&handle_request_remote_session(
+            &store,
+            &json_req(
+                "POST",
+                "/api/v1/sessions/request",
+                &format!(r#"{{"target_public_id":"{pid}","access_password":"k7m9p2"}}"#),
+            ),
+            &root_id,
+            "root_admin",
+        ));
+        assert_eq!(ok.get_str("state"), Some("active"));
+        assert_eq!(ok.get_bool("auto_accepted"), Some(true));
 
         let _ = fs::remove_dir_all(&dir);
     }

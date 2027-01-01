@@ -46,11 +46,13 @@ $ClientFiles = @(
     (Join-Path $BinDir "nr-client.exe")
 )
 
-Write-Host "[2/4] Packing NR-User-Setup-$Version.exe ..."
+Write-Host "[2/4] Packing NR-User-Setup-$Version.exe & NR-User-Portable-$Version.exe ..."
 & $InstallerStub --pack $InstallerStub (Join-Path $DistDir "NR-User-Setup-$Version.exe") user @ClientFiles
+Copy-Item -Force (Join-Path $BinDir "nr-client.exe") (Join-Path $DistDir "NR-User-Portable-$Version.exe")
 
-Write-Host "[3/4] Packing NR-Admin-Setup-$Version.exe ..."
+Write-Host "[3/4] Packing NR-Admin-Setup-$Version.exe & NR-Admin-Portable-$Version.exe ..."
 & $InstallerStub --pack $InstallerStub (Join-Path $DistDir "NR-Admin-Setup-$Version.exe") admin @ClientFiles
+Copy-Item -Force (Join-Path $BinDir "nr-client.exe") (Join-Path $DistDir "NR-Admin-Portable-$Version.exe")
 
 Write-Host "[4/4] Generating SHA256SUMS.txt ..."
 $Sums = Get-ChildItem $DistDir -Filter "*.exe" | ForEach-Object {

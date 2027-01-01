@@ -7,7 +7,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SERVICE_NAME: &str = "NRRemoteService";
 const DEFAULT_SERVER_URL: &str = match option_env!("NR_DEFAULT_SERVER_URL") {
     Some(v) => v,
     None => "https://172.18.102.9",
@@ -122,8 +121,14 @@ fn main() {
         "--uninstall-service" => {
             uninstall_windows_service();
         }
+        "--run-service" => {
+            if let Err(e) = nr_core::win_service::run_as_windows_service(service_worker) {
+                eprintln!("[nr-service] SCM runner error: {e}");
+                std::process::exit(1);
+            }
+        }
         _ => {
-            println!("Usage: nr-service [--status | --check-update | --apply-update | --rollback | --install-service | --uninstall-service | --version]");
+            println!("Usage: nr-service [--status | --check-update | --apply-update | --rollback | --install-service | --uninstall-service | --run-service | --version]");
         }
     }
 }
@@ -212,17 +217,62 @@ fn rollback(cfg_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn service_worker(stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+    let cfg_path = default_config_path();
+    while !stop.load(Ordering::SeqCst) {
+        let cfg = load_or_create_config(&cfg_path);
+        let server_url = cfg
+            .get_str("server_url")
+            .unwrap_or(DEFAULT_SERVER_URL)
+            .trim_end_matches('/')
+            .to_owned();
+        let insecure = cfg.get_bool("allow_insecure_tls").unwrap_or(false);
+        let duid = cfg.get_str("device_uid").unwrap_or("").to_owned();
+        let dtok = cfg.get_str("device_token").unwrap_or("").to_owned();
+        if !duid.is_empty() && !dtok.is_empty() {
+            let mut body = Json::obj();
+            body.set("device_uid", Json::from(duid.as_str()));
+            body.set("device_token", Json::from(dtok.as_str()));
+            let url = format!("{server_url}/api/v1/devices/guest-heartbeat");
+            let mut cmd = Command::new("curl");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.args(["-sS", "--max-time", "8"]);
+            if insecure {
+                cmd.arg("-k");
+            }
+            cmd.args([
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                &body.to_json_string(),
+                &url,
+            ]);
+            let _ = cmd.output();
+        }
+        for _ in 0..10 {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+}
+
 fn install_windows_service() {
     #[cfg(windows)]
     {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nr-service.exe"));
-        let bin_arg = format!("binPath= \"{}\"", exe.display());
-        let status = Command::new("sc.exe")
-            .args(["create", SERVICE_NAME, &bin_arg, "start=", "auto", "DisplayName=", "NR Remote Desktop Service"])
-            .status();
-        match status {
-            Ok(s) if s.success() => println!("[nr-service] Windows service {SERVICE_NAME} registered (start=auto)."),
-            _ => eprintln!("[nr-service] Could not register service (Administrator privilege required)."),
+        let bin = format!("\"{}\" --run-service", exe.display());
+        match nr_core::win_service::register_and_start_service(&bin) {
+            Ok(()) => println!("[nr-service] Windows service {} registered and running.", nr_core::win_service::SERVICE_NAME),
+            Err(e) => eprintln!("[nr-service] {e}"),
         }
     }
     #[cfg(not(windows))]
@@ -232,9 +282,8 @@ fn install_windows_service() {
 fn uninstall_windows_service() {
     #[cfg(windows)]
     {
-        let _ = Command::new("sc.exe").args(["stop", SERVICE_NAME]).status();
-        let _ = Command::new("sc.exe").args(["delete", SERVICE_NAME]).status();
-        println!("[nr-service] Windows service {SERVICE_NAME} removed.");
+        let _ = nr_core::win_service::remove_service();
+        println!("[nr-service] Windows service {} removed.", nr_core::win_service::SERVICE_NAME);
     }
     #[cfg(not(windows))]
     println!("[nr-service] not applicable on non-Windows host.");

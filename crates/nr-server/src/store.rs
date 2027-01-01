@@ -48,9 +48,32 @@ pub struct LiveSession {
 #[derive(Default)]
 pub struct SessionHub {
     pub sessions: HashMap<String, LiveSession>,
+    /// In-memory SHA-256 hex hash of each peer's current One-Time / Permanent password.
+    pub peer_password_hashes: HashMap<String, String>,
 }
 
 impl SessionHub {
+    pub fn set_peer_password_hash(&mut self, public_id: &str, hash_hex: &str) {
+        let h = hash_hex.trim().to_ascii_lowercase();
+        if public_id.is_empty() {
+            return;
+        }
+        if h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+            self.peer_password_hashes.insert(public_id.to_owned(), h);
+        }
+    }
+
+    pub fn verify_peer_password(&self, public_id: &str, raw_password: &str) -> bool {
+        if raw_password.is_empty() {
+            return false;
+        }
+        let Some(stored) = self.peer_password_hashes.get(public_id) else {
+            return false;
+        };
+        let got = nr_crypto::sha256::sha256_hex(raw_password.as_bytes());
+        nr_crypto::constant_time_eq(stored.as_bytes(), got.as_bytes())
+    }
+
     pub fn prune_stale(&mut self, now: u64) {
         self.sessions.retain(|_, s| {
             let max_age = if s.state == "active" { 300 } else { 120 };
@@ -61,7 +84,10 @@ impl SessionHub {
     pub fn pending_for_public_id(&self, public_id: &str) -> Vec<Json> {
         self.sessions
             .values()
-            .filter(|s| s.target_public_id == public_id && s.state == "pending")
+            .filter(|s| {
+                s.target_public_id == public_id
+                    && (s.state == "pending" || (s.state == "active" && s.frame_seq == 0))
+            })
             .map(|s| {
                 let mut o = Json::obj();
                 o.set("session_id", Json::from(s.session_id.clone()));
@@ -69,6 +95,7 @@ impl SessionHub {
                 o.set("from_label", Json::from(s.from_label.clone()));
                 o.set("quality", Json::from(s.quality.clone()));
                 o.set("protocol", Json::from(s.protocol.clone()));
+                o.set("auto_accepted", Json::from(s.state == "active"));
                 o.set("created_at", Json::from(s.created_at));
                 o
             })

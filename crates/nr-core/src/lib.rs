@@ -3,6 +3,7 @@
 pub mod http;
 pub mod p2p;
 pub mod stun;
+pub mod win_service;
 pub mod ws;
 
 use nr_proto::QualityPreset;
