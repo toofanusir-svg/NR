@@ -53,6 +53,9 @@ Copy-Item -Force (Join-Path $BinDir "nr-client.exe") (Join-Path $DistDir "NR-Use
 Write-Host "[3/4] Packing NR-Admin-Setup-$Version.exe & NR-Admin-Portable-$Version.exe ..."
 & $InstallerStub --pack $InstallerStub (Join-Path $DistDir "NR-Admin-Setup-$Version.exe") admin @ClientFiles
 Copy-Item -Force (Join-Path $BinDir "nr-client.exe") (Join-Path $DistDir "NR-Admin-Portable-$Version.exe")
+if (Test-Path (Join-Path $BinDir "nr-cli.exe")) {
+    Copy-Item -Force (Join-Path $BinDir "nr-cli.exe") (Join-Path $DistDir "nr-cli-$Version.exe")
+}
 
 Write-Host "[4/4] Generating SHA256SUMS.txt ..."
 $Sums = Get-ChildItem $DistDir -Filter "*.exe" | ForEach-Object {

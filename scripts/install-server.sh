@@ -49,15 +49,17 @@ if ! command -v cargo >/dev/null 2>&1; then
   source "$HOME/.cargo/env"
 fi
 
-echo "[3/7] Building nr-server and nr-relay (release)..."
+echo "[3/7] Building nr-server, nr-relay, and nr-cli (release)..."
 cd "$REPO_ROOT"
-cargo build --release -p nr-server -p nr-relay
+cargo build --release -p nr-server -p nr-relay -p nr-cli
 
 echo "[4/7] Creating system user and directories..."
 id -u nr >/dev/null 2>&1 || useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin nr
 mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/backup" "$DATA_DIR/releases" "$CONFIG_DIR"
 cp "$REPO_ROOT/target/release/nr-server" "$INSTALL_DIR/bin/nr-server"
 cp "$REPO_ROOT/target/release/nr-relay" "$INSTALL_DIR/bin/nr-relay"
+cp "$REPO_ROOT/target/release/nr-cli" "$INSTALL_DIR/bin/nr-cli"
+ln -sf "$INSTALL_DIR/bin/nr-cli" /usr/local/bin/nr-cli
 cp "$REPO_ROOT/scripts/update-server.sh" "$INSTALL_DIR/bin/update-server.sh"
 cp "$REPO_ROOT/scripts/setup-ssl.sh" "$INSTALL_DIR/bin/setup-ssl.sh"
 cp "$REPO_ROOT/scripts/uninstall-server.sh" "$INSTALL_DIR/bin/uninstall-server.sh"

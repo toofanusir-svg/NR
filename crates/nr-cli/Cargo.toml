@@ -1,0 +1,9 @@
+[package]
+name = "nr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nr-crypto.workspace = true
+nr-proto.workspace = true

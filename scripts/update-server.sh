@@ -189,7 +189,7 @@ update_from_git() {
   echo "[nr-update] Building ${UPDATE_REPO}@${UPDATE_BRANCH} (v${new_version}, commit ${new_commit})..."
   write_status "updating" "در حال بیلد نسخه جدید (v${new_version} • ${new_commit})..." "$new_commit" "$new_version"
 
-  if ! NR_BUILD_COMMIT="$new_commit" cargo build --release --manifest-path "${REPO_DIR}/Cargo.toml" -p nr-server -p nr-relay; then
+  if ! NR_BUILD_COMMIT="$new_commit" cargo build --release --manifest-path "${REPO_DIR}/Cargo.toml" -p nr-server -p nr-relay -p nr-cli; then
     write_status "failed" "بیلد نسخه جدید ناموفق بود؛ نسخه قبلی بدون تغییر باقی ماند." "$new_commit" "$new_version"
     exit 1
   fi
@@ -202,9 +202,12 @@ update_from_git() {
   systemctl stop nr-server nr-relay || true
   cp -f "${REPO_DIR}/target/release/nr-server" "${INSTALL_DIR}/bin/nr-server.tmp"
   cp -f "${REPO_DIR}/target/release/nr-relay" "${INSTALL_DIR}/bin/nr-relay.tmp"
+  cp -f "${REPO_DIR}/target/release/nr-cli" "${INSTALL_DIR}/bin/nr-cli.tmp"
   mv -f "${INSTALL_DIR}/bin/nr-server.tmp" "${INSTALL_DIR}/bin/nr-server"
   mv -f "${INSTALL_DIR}/bin/nr-relay.tmp" "${INSTALL_DIR}/bin/nr-relay"
-  chmod +x "${INSTALL_DIR}/bin/nr-server" "${INSTALL_DIR}/bin/nr-relay"
+  mv -f "${INSTALL_DIR}/bin/nr-cli.tmp" "${INSTALL_DIR}/bin/nr-cli"
+  chmod +x "${INSTALL_DIR}/bin/nr-server" "${INSTALL_DIR}/bin/nr-relay" "${INSTALL_DIR}/bin/nr-cli"
+  ln -sf "${INSTALL_DIR}/bin/nr-cli" /usr/local/bin/nr-cli
 
   for sc in update-server.sh setup-ssl.sh uninstall-server.sh; do
     if [[ -f "${REPO_DIR}/scripts/${sc}" ]]; then

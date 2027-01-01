@@ -23,6 +23,8 @@ fn main() {
     let mut check_update_url: Option<String> = None;
     let mut list_bans = false;
     let mut unban_target: Option<String> = None;
+    let mut root_info = false;
+    let mut reset_root_password: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -54,9 +56,67 @@ fn main() {
                 unban_target = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--root-info" => {
+                root_info = true;
+            }
+            "--reset-root-password" if i + 1 < args.len() => {
+                reset_root_password = Some(args[i + 1].clone());
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
+    }
+
+    if root_info || reset_root_password.is_some() {
+        let mut store = Store::load_or_init(&data_dir, ticket_secret).unwrap_or_else(|e| {
+            eprintln!("[nr-server] failed to open store: {e}");
+            std::process::exit(1);
+        });
+        if let Some(new_pass) = reset_root_password {
+            if new_pass.len() < 10 {
+                eprintln!("[nr-server] ERROR: root password must be at least 10 characters.");
+                std::process::exit(1);
+            }
+            let hash = nr_crypto::password::hash_secret(&new_pass).unwrap_or_else(|e| {
+                eprintln!("[nr-server] hash failed: {e}");
+                std::process::exit(1);
+            });
+            let mut updated_email = String::new();
+            for acc in store.array_mut("accounts") {
+                if acc.get_str("role") == Some("root_admin") {
+                    acc.set("password_hash", Json::from(hash.clone()));
+                    acc.set("status", Json::from("active"));
+                    acc.set("lockout_strikes", Json::from(0u32));
+                    updated_email = acc.get_str("email").unwrap_or("root@nr.local").to_owned();
+                    break;
+                }
+            }
+            store.unban_target(&updated_email);
+            store.audit(None, "cli", "root.password_reset", &updated_email, "cli", Json::obj());
+            if let Err(e) = store.save() {
+                eprintln!("[nr-server] failed to save store: {e}");
+                std::process::exit(1);
+            }
+            println!("[nr-server] Root Admin password reset for {updated_email} (restart nr-server to reload in-memory store).");
+            return;
+        }
+        for acc in store.array("accounts") {
+            if acc.get_str("role") == Some("root_admin") {
+                println!("Root Admin Email:  {}", acc.get_str("email").unwrap_or("-"));
+                println!("Status:            {}", acc.get_str("status").unwrap_or("-"));
+                break;
+            }
+        }
+        if let Ok(env_raw) = std::fs::read_to_string("/etc/nr/nr.env") {
+            for line in env_raw.lines() {
+                if line.starts_with("NR_ROOT_PASSWORD=") {
+                    println!("Initial Password (nr.env): {}", line.trim_start_matches("NR_ROOT_PASSWORD="));
+                }
+            }
+        }
+        println!("Note: store.json keeps only PBKDF2 hash; if changed via web panel, reset using --reset-root-password '<NewPass>'.");
+        return;
     }
 
     if list_bans || unban_target.is_some() {
